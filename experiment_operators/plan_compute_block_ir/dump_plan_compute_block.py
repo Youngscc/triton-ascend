@@ -315,7 +315,8 @@ def main() -> None:
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     raw_log_path = args.output_dir / "mlir-pass-dump.log"
-    os.environ["MLIR_ENABLE_DUMP"] = "1"
+    if os.environ.get("TA_UB_MINIMAL_DUMP") != "1":
+        os.environ["MLIR_ENABLE_DUMP"] = "1"
 
     context = ir.context()
     ir.load_dialects(context)
@@ -339,7 +340,7 @@ def main() -> None:
     }
     if args.multibuffer_num is not None:
         option_values.update(multibuffer=True, multibuffer_num=args.multibuffer_num)
-    options = NPUOptions(**option_values)
+    options = globals().get("OFFLINE_OPTIONS", NPUOptions)(**option_values)
     source = ASTSource(kernel, signature, constants)
     codegen_fns = {"min_dot_size": min_dot_size(None)}
 
@@ -412,6 +413,11 @@ def main() -> None:
         "plan_ir_unavailable_reason": plan_error,
         "resolved_options": {key: metadata.get(key, value) for key, value in options.__dict__.items()},
         "disable_vf_operand_substitution": metadata.get("disable_vf_operand_substitution", False),
+        "program_grid_metadata": {
+            key: metadata[key] for key in (
+                "program_grid_transforms", "program_grid_mapping_applied", "row_coalescing_applied",
+            ) if key in metadata
+        },
         "ttadapter_bridge": "mlir22-bytecode-v4-to-mlir19-text",
         "plan_capture_version": "after-complete-plan-compute-block-pass-v2",
     }

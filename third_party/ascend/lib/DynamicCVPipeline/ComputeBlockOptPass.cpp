@@ -30,6 +30,7 @@
 #include "ascend/include/DynamicCVPipeline/PlanComputeBlockPass.h"
 
 #include "mlir/Pass/PassManager.h"
+#include <cstdlib>
 
 using namespace mlir;
 using namespace triton;
@@ -39,6 +40,12 @@ void ComputeBlockOptPass::runOnOperation() {
 
   if (CVPipeline::hasFallbackAttr(module)) {
     return;
+  }
+
+  if (std::getenv("TA_UB_CAPTURE_PCB")) {
+    llvm::errs() << "// -----// IR Dump Before mlir::triton::ComputeBlockOptPass (compute-block-opt) //----- //\n";
+    module.print(llvm::errs(), OpPrintingFlags().enableDebugInfo());
+    llvm::errs() << "\n// -----// IR Dump End UB validation PCB //----- //\n";
   }
 
   OpPassManager pm(module.getOperationName());
