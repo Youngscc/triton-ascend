@@ -23,11 +23,17 @@ def cv_variants(*, compact=False):
         yield {DYNAMIC: True, **dict(zip(SLOTS, slots)), OUTER: outer}
 
 
-def backend_variants(*, compact=False, vector=False):
+def backend_variants(*, compact=False, vector=False, fold_gm=False):
     # A5 lowers both 2 and 3 to the auto-multibuffer switch.
     stages = (1, 2) if compact else (1, 2, 3)
     modes = [{STAGES: n, AUTO: n != 1} for n in stages]
-    counts = ((1, 1, 1, 1), (1, 1, 1, 2)) if vector else product((1, 2), repeat=len(LAYERS))
+    if compact:
+        # GM, L1, L0C, UB. Auto-off represents 1111 at each preload setting.
+        counts = () if vector else ((1, 1, 1, 2), )
+        if not (fold_gm or vector):
+            counts += ((2, 1, 1, 1), (2, 1, 1, 2))
+    else:
+        counts = ((1, 1, 1, 1), (1, 1, 1, 2)) if vector else product((1, 2), repeat=len(LAYERS))
     modes.extend({MODE: tuple(zip(LAYERS, slots)), AUTO: True} for slots in counts)
     for mode, preload, vf in product(modes, (False, True), VF_MODES):
         yield {**mode, PRELOAD: preload, VF: vf}
@@ -420,13 +426,16 @@ def predict(failures, *, lower=None, verify_vector=False, space=None):
     # Keep the full enumeration available for explicit audits and custom hooks.
     vector = space is not None and space.vector
     layouts = cv_variants() if space is None else cv_variants(compact=True)
-    if vector:
+    if space and space.static_only:
         layouts = ({DYNAMIC: False}, )
     static_viable = False
     for cv in layouts:
+        if space and space.fold_outer and cv.get(OUTER):
+            continue
         equivalent = (verify_vector and static_viable and lower is not None and cv[DYNAMIC]
                       and baselines.verify_vector_revert(cv_key(cv), lower))
-        variants = backend_variants() if space is None else backend_variants(compact=True, vector=vector)
+        variants = (backend_variants(compact=True, vector=vector, fold_gm=space.fold_gm)
+                    if space else backend_variants())
         for backend in variants:
             values = {**cv, **backend}
             if space and not space.in_retry_set(values):

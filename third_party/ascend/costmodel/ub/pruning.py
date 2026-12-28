@@ -1,7 +1,22 @@
 """A5 UB rescue. Structural sharing and empirical capacity decisions are separate."""
 from __future__ import annotations
 
-from .parameters import AUTO, DYNAMIC, MODE, OUTER, PRELOAD, SLOTS, STAGES, VF
+import re
+
+from .parameters import AUTO, DYNAMIC, MODE, OUTER, PRELOAD, SLOTS, STAGES, VF, WORKSPACE
+
+
+def module_core_type(ir):
+    """Read the canonical MLIR module header, never a function or a nested module."""
+    header = re.search(r"^module(?: @[^ ]+)? attributes ([^\n]*)", ir or "", re.M)
+    if not header and ir and '"builtin.module"()' in ir:
+        header = re.search(r"^\}\) (\{.*\}) : \(\) -> \(\)", ir, re.M)
+    if header:
+        attrs = header[1].partition("} {")[0]
+        core = re.search(r"\bhivm\.module_core_type\s*=\s*#hivm\.module_core_type<(AIV|MIX|AIC)>", attrs)
+        if core:
+            return core[1]
+    return None
 
 
 def _single(dynamic=False):
@@ -22,6 +37,10 @@ class RescueSpace:
     def __init__(self, parser_mode, failures):
         from .dual_ir import Baselines
 
+        self.core = None
+        self.static_only = False
+        self.fold_outer = False
+        self.fold_gm = False
         self.mode = parser_mode
         self.source = failures[0].options
         self.capacity = failures[0].capacity
@@ -35,13 +54,33 @@ class RescueSpace:
         if len(failures) != 1 or not self.capacity or not failures[0].preplan:
             return
         original = failures[0]
+        self.core = module_core_type(original.preplan)
         active = self.source.get(DYNAMIC)
-        if parser_mode == "vector":
-            if active or 'mix_mode = "aiv"' not in original.ir or "linalg.matmul" in original.ir:
+        ir = original.ir
+        # Static TTAdapter is the input to PreCheckAvailable. An already
+        # transformed DynamicCV layout cannot establish either condition.
+        if self.core and active is False and "func.func " in ir:
+            # MarkMainLoop requires a for/while parent. AnalyzeScope
+            # abandons DynamicCV when no such loop has been marked.
+            loops = ir.count("scf.for")
+            no_loop = loops == 0 and "scf.while" not in ir
+            self.static_only = "linalg.matmul" not in ir or "scope.scope" in ir or no_loop
+            # StandardizeOp does not introduce a nested scf.for. Leave
+            # all multi-loop inputs, including sibling loops, untouched.
+            self.fold_outer = (not self.static_only and self.core in ("MIX", "AIC") and loops == 1
+                               and "scf.while" not in ir and "ssbuffer.outer_main_loop" not in ir)
+            # On static A5 the default workspace depth is already two.
+            workspace = (original.request or {}).get(WORKSPACE, self.source.get(WORKSPACE))
+            standalone = ("hivm.part_of_mix" not in original.preplan and "func_core_type<MIX>" not in original.preplan)
+            pure = self.core == "AIV" or (self.core == "AIC" and module_core_type(original.before_vf) == "AIC")
+            self.fold_gm = self.static_only and pure and standalone and workspace in (None, 2)
+        if self.core == "AIV":
+            self.mode = "vector"
+            if not self.fold_gm or 'mix_mode = "aiv"' not in ir or "linalg.matmul" in ir:
                 return
             base = Baselines(failures)
-            # No Matmul => DynamicCV PreCheckMatmul reverts. The standalone
-            # AIV check also excludes TCB, ND2NZ, Fixpipe and Cube memory.
+            # Both auto-on and explicit 1112 mark ordinary UB loads/stores
+            # twice. No Cube or coupled consumer can distinguish them.
             self.vector = bool(base.models and base.models[0].vector_only)
             if not self.vector:
                 return
@@ -58,10 +97,11 @@ class RescueSpace:
                 if single - largest <= self.capacity:
                     self.reserve_split = True
                     self.probe = {**_single(), VF: "ub-aware-op"}
-        elif parser_mode == "mix" and 'mix_mode = "mix"' in original.ir:
+        elif self.core == "MIX" and 'mix_mode = "mix"' in ir:
+            self.mode = "mix"
             # With preload, test the static non-preloaded route first. A
             # failed static non-preloaded route instead gets minimum CV slots.
-            self.probe = _single(not active and self.source.get(PRELOAD) is False)
+            self.probe = _single(not self.static_only and not active and self.source.get(PRELOAD) is False)
 
     def probes(self):
         if self.probe is None:
