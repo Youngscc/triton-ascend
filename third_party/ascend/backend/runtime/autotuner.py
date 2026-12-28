@@ -2168,7 +2168,7 @@ class AutoTilingTuner(Autotuner):
             policy.setdefault("top_k", None if policy["enable_ub"] and policy["enable_perf"] else 1.0)
             self.costmodel_options = policy
             key.append(("costmodel", tuple(sorted((name, repr(value)) for name, value in policy.items()))))
-            key.append(("a5_adapter_rescue", (target.arch, "ub-ast-v5")))
+            key.append(("a5_adapter_rescue", (target.arch, "ub-ast-v6")))
 
         key = tuple(key)
         if key not in self.cache:

@@ -174,13 +174,20 @@ def _effective_stages(stages, options, adapter):
     return stages
 
 
-def _request_key(values, adapter):
+def _request_key(values, adapter, *, compact=False):
     params = dict(values)
     stages = _effective_stages(params.pop(adapter.STAGES, None), params, adapter)
     if params.get(adapter.DYNAMIC) and adapter.SLOTS[2] in params:
         params[adapter.SLOTS[2]] = 1
-    if adapter.MODE in params and params[adapter.MODE] is not None:
-        params[adapter.MODE] = tuple(sorted(dict(params[adapter.MODE]).items()))
+    if params.get(adapter.MODE) is not None:
+        mode = dict(params[adapter.MODE])
+        if compact and mode == dict.fromkeys(adapter.LAYERS, 1):
+            # Do not retry an original 1111 overflow as the auto-off probe.
+            del params[adapter.MODE]
+            params[adapter.AUTO] = False
+            stages = 1
+        else:
+            params[adapter.MODE] = tuple(sorted(mode.items()))
     return stages, frozenset(params.items())
 
 
@@ -251,7 +258,7 @@ def _plan_tiling(tuner, launch, base, failures, group_id, adapter, summary, *, s
     canonical, layout_keys = {}, {}
     use_ub = policy.get("enable_ub", True)
     share = use_ub and _can_share_trials(tuner, base, adapter)
-    failed = {_request_key(f.request, adapter) for f in failures if share and f.request}
+    failed = {_request_key(f.request, adapter, compact=space is not None) for f in failures if share and f.request}
 
     def lower(options, base=base):
         summary["adapter_calls"] += 1
@@ -435,14 +442,17 @@ def _run_tiling(tuner, args, launch, base, failures, group_id, adapter, summary)
     mode = getattr(tuner, "parser_mode", None)
     space = None
     probes = {}
-    # Explicit shortlists, hooks and user-defined operands keep their own semantics.
+    # Pre-marked scopes can activate the 1111 rules even with preload off.
+    custom_ir = launch.get("ir_override") or base.kwargs.get("ir_override")
     if (policy.get("enable_ub", True) and policy.get("top_k") is None and mode in ("vector", "mix", "cube")
-            and _can_share_trials(tuner, base, adapter)):
+            and _can_share_trials(tuner, base, adapter) and not custom_ir
+            and not any("hivm.preload_num" in f.ir for f in failures)):
         started = time.perf_counter()
         space = adapter.RescueSpace(mode, failures)
         summary["ast_" + mode] += 1
+        summary["module_" + (space.core or "unknown")] += 1
         summary["screen_seconds"] += time.perf_counter() - started
-        failed = {_request_key(f.request, adapter) for f in failures if f.request}
+        failed = {_request_key(f.request, adapter, compact=True) for f in failures if f.request}
         for request in space.probes():
             if _request_key(request, adapter) in failed:
                 continue
