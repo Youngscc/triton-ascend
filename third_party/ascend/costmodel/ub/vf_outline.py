@@ -11,7 +11,7 @@ from dataclasses import replace
 from functools import lru_cache
 from pathlib import Path
 
-from .adapter import _SHAPE
+from .adapter import _SHAPE, _size
 from .dual_ir import _functions
 from .model_types import LifeInterval, MemoryEntry, UnsupportedModelError
 
@@ -24,10 +24,10 @@ def _vector_passes(tool, modified_ns, flatten):
         tool, "--lower-hfusion-regbase-pipeline=target=Ascend950PR_9579 enable-triton-kernel-compile=true "
         f"enable-vf-fusion=true enable-flatten={str(flatten).lower()}", "--dump-pass-pipeline"
     ], input="module {}\n", text=True, timeout=30, capture_output=True, check=True)
-    return _suffix(result.stderr + "\n" + result.stdout)
+    return _split_pipeline(result.stderr + "\n" + result.stdout)
 
 
-def _suffix(dump):
+def _split_pipeline(dump):
     managers = [s.strip() for s in dump.splitlines() if s.strip().startswith("builtin.module(")]
     if len(managers) != 1 or not managers[0].endswith(")"):
         raise UnsupportedModelError("vf_pipeline_unavailable")
@@ -38,20 +38,29 @@ def _suffix(dump):
     if ("outline-vector-function" not in passes or "hfusion-auto-vectorize-v2" not in passes
             or re.search(r"plan-memory|bufferize|compile-regbase|vf-fusion\{", passes)):
         raise UnsupportedModelError("unsupported_vf_pipeline")
-    return passes
+    return matches[0][0][:-1], passes
 
 
-def replay(before, mode, optimizer):
+def fusion_pipeline(before, mode, optimizer):
     tool = Path(optimizer).resolve(strict=True)
     if tool.name not in ("bishengir-opt", "bishengir-opt.exe") or mode not in ("all-op", "max-parallel", "ub-aware-op"):
         raise UnsupportedModelError("unsupported_vf_request")
     # The mixed-kernel path needs separate Cube layout legalization.
     # On a standalone vector entry flattening can itself create VF edges.
     flatten = "_mix_aic(" not in before and "_mix_aiv(" not in before
-    suffix = _vector_passes(tool, tool.stat().st_mtime_ns, flatten)
+    fusion, suffix = _vector_passes(tool, tool.stat().st_mtime_ns, flatten)
+    # Keep the target's reduction, outlining and resource options intact.
+    fusion, count = re.subn(r"\bfusion-mode=[^ }]+", "fusion-mode=" + mode, fusion)
+    if count != 1:
+        raise UnsupportedModelError("vf_pipeline_unavailable")
+    return tool, fusion, suffix
+
+
+def replay(before, mode, optimizer):
+    tool, fusion, suffix = fusion_pipeline(before, mode, optimizer)
     # On the 950 regbase path AllOp can leave the original VF pass
     # unchanged. Auto-vectorization can still create new outlined calls.
-    passes = ["vf-fusion{fusion-mode=" + mode + "}", suffix]
+    passes = [fusion, suffix]
     # Indexed reductions need shape legalization before HIVM conversion.
     # Compare both layouts at the earlier HFusion outline boundary.
     if "hfusion.reduce_with_index" not in before:
@@ -168,8 +177,10 @@ def _loop_scratch(fn, operands, empty):
 
 def _writable_input(fn, args, lines, index, result):
     """A last-use writable tensor can supply its own pointwise output."""
-    formals = re.findall(r"(%[\w.$-]+): (tensor<[^>]+>)", fn.partition("\n")[0])
-    if len(formals) != len(args) or fn.count("vector.transfer_write ") != 1 or "reduction" in fn:
+    formals = re.findall(r"(%[\w.$-]+): (tensor<[^>]+>|[\w]+)", fn.partition("\n")[0])
+    # A register reduction may consume a slice just once. A separate
+    # reduction loop can reread the source before the writeback traversal.
+    if len(formals) != len(args) or fn.count("vector.transfer_write ") != 1 or "reductionLoop" in fn:
         return False
     parts = fn.split("vector.transfer_write ")
     if "vector.transfer_read" in parts[1]:
@@ -288,12 +299,54 @@ def _reduction_updates(ir, name):
     return sorted(sizes)
 
 
+def _call_peak(ir, name):
+    """Live operand tiles in a destination-passing vector outline."""
+    functions = {fn.partition("(")[0]: fn for fn in _functions(ir)}
+    lines = [line.strip() for line in functions[name].splitlines()]
+    empty = {line.split()[0] for line in lines if " = tensor.empty()" in line}
+    last_use = {v: i for i, line in enumerate(lines) for v in _SSA.findall(line)}
+    live = {}
+    peak = 0
+    for index, line in enumerate(lines):
+        if not _CALL.search(line):
+            continue
+        target, _, actuals = line.partition("call @")[2].partition("(")
+        args = _SSA.findall(actuals.partition(")")[0])
+        inputs, _, results = line.rpartition(" : ")[2].partition(" -> ")
+        types = list(_result_types(inputs))
+        if len(types) != len(args):
+            return None
+        # Every formal storage operand is charged, including empty destinations.
+        # Direct handoffs stay live until their last use, even across other VFs.
+        live = {v: size for v, size in live.items() if last_use[v] >= index}
+        buffers = dict(live)
+        for arg, typ in zip(args, types):
+            if match := _SHAPE.match(typ):
+                size = _size(match)
+                if size is None:
+                    return None
+                buffers[arg] = size
+        outputs = list(_result_types(results))
+        if outputs and any(_SHAPE.match(t) for t in outputs):
+            if len(outputs) != 1 or not types or types[-1] != results or args[-1] not in empty:
+                return None
+            lhs = _RESULT.match(line)
+            if not lhs or lhs[2]:
+                return None
+            live[lhs[1]] = buffers[args[-1]]
+            if _writable_input(functions[target], args, lines, index, results):
+                del buffers[args[-1]]
+        peak = max(peak, sum(buffers.values()))
+    return peak
+
+
 class Edges(Counter):
     """Private tensor edge counts and the number of calls that can exchange them."""
 
     def __init__(self, calls, reductions=(), reusable=()):
         super().__init__((math.prod(dims), bits) for call in calls for dims, bits, local in call if local)
         self.call_count = len(calls)
+        self.call_peak = None
         self.reductions = set(reductions)
         self.reusable = Counter((count, bits) for _, count, bits in reusable)
 
@@ -308,10 +361,15 @@ def stable(before, mode, optimizer, name, repeat, digests):
         reusable = set()
         calls = signature(ir, name, reusable)
         reductions = _reduction_updates(ir, name)
-        seen.append(hashlib.sha256(json.dumps([calls, reductions, sorted(reusable)]).encode()).hexdigest())
+        check_peak = mode == "ub-aware-op" or (mode == "all-op" and len(calls) == 1)
+        peak = _call_peak(ir, name) if check_peak else None
+        data = [calls, reductions, sorted(reusable), peak]
+        seen.append(hashlib.sha256(json.dumps(data).encode()).hexdigest())
         if seen[-1] != seen[0]:
             raise UnsupportedModelError("unstable_vf_outline")
-    return Edges(calls, reductions, reusable)
+    result = Edges(calls, reductions, reusable)
+    result.call_peak = peak
+    return result
 
 
 def split_updates(scope, entries, lines, sizes):

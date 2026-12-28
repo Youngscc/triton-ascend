@@ -394,6 +394,7 @@ def test_vf_reserve_requires_a_paired_layout_and_preserves_existing_storage():
     for mode in ("ub-aware-op", "all-op"):
         result = model.forecast({**CV221, a.VF: mode}, explain=True)
         assert result.reason == "alternate_cv_vf_estimate"
+        assert result.work is None
         assert result.peak == 192
         assert result.trace[1]["objects"][-1].origin == "vf_fanout"
         assert not result.trace[1]["removed"]
@@ -1130,3 +1131,174 @@ def test_resident_exchanges_cannot_credit_an_absent_product():
     products = [SimpleNamespace(start=i, end=i + 1, size=n) for i, n in enumerate((32, 64, 64))]
     assert du._live_bytes(products, exclude_largest=True) == 64
     assert du._live_bytes(products, exclude_largest=True, resident=du.Counter({64: 2})) == 32
+
+
+def test_multibuffer_peak_is_not_monotonic():
+    from third_party.ascend.costmodel.ub import LifeInterval, MemoryEntry, plan_lite
+    shapes = [(3, 6, 3), (4, 4, 7), (4, 6, 6), (5, 7, 5), (7, 8, 6), (7, 8, 6)]
+    entries = [
+        MemoryEntry(str(i), n * 32, (LifeInterval(lo, hi), ), 32, multiplicity_kind="ordinary" if i == 0 else "single")
+        for i, (lo, hi, n) in enumerate(shapes)
+    ]
+    plans = [plan_lite(entries, multibuffer_num=n, ub_capacity_bytes=608, entry_graph_complete=False) for n in (1, 2)]
+    assert [p.live_lower_bound_bytes for p in plans] == [544, 608]
+    assert [p.predicted_peak_bytes for p in plans] == [640, 608]
+
+
+def test_tile_service_interval_and_vf_private_edges():
+    from pathlib import Path
+    from third_party.ascend.costmodel.ub import vf_partition, vf_outline
+    from third_party.ascend.costmodel.ub.trial import TileWork
+    profile = json.loads((Path(a.__file__).parents[1] / "configs/ascend_davidv100.json").read_bytes())
+    work = TileWork(4096, 4096, 1, 1, True, 2, (4096, 4096), (4096, 4096))
+    assert replace(work, load_slots=2, store_slots=2).cycles(profile) < work.cycles(profile)
+    assert replace(work, loop=False).cycles(profile) == replace(work, loop=False, load_slots=2).cycles(profile)
+    old = vf_outline.Edges([(((1024,), 32, True),), ()])
+    new = vf_outline.Edges([()])
+    preview = object.__new__(vf_partition.PartitionPreview)
+    preview.outlines = {"max-parallel": old, "ub-aware-op": new}
+    preview.modules = {}
+    assert preview.timing("all-op", work) == work
+    fused = preview.timing("ub-aware-op", work)
+    assert fused.calls == 1 and fused.edge_delta == ((4096, -1),)
+    assert work.cycles(profile) - fused.cycles(profile) == 35 + 16
+
+
+def test_static_exchange_replacement_needs_two_complete_single_bank_halves():
+    base = object.__new__(du._Baseline)
+    base.key, base.binding = ((False, ), ), "split"
+    base.front = SimpleNamespace(coupled=False)
+
+    def half():
+        entry = SimpleNamespace(entry_id="x", size_bytes=128, fixed_count=1, alias_group=None)
+        return SimpleNamespace(entries=[entry], access={"x": SimpleNamespace(coupled="3")})
+
+    base.scopes = [half(), half()]
+    layout = SimpleNamespace(cross={"4": SimpleNamespace(logical=128)})
+    assert base._same_exchange_family(layout)
+    entry = base.scopes[-1].entries[0]
+    entry.size_bytes = 64
+    assert not base._same_exchange_family(layout)
+    entry.size_bytes, entry.fixed_count = 128, 2
+    assert not base._same_exchange_family(layout)
+
+
+def test_split_outline_retains_handoffs_only_through_the_last_use():
+    from third_party.ascend.costmodel.ub.vf_outline import _call_peak
+    ir = """
+func.func @kernel(%x: tensor<16xf32>, %y: tensor<32xf32>) {
+  %d = tensor.empty() : tensor<16xf32>
+  %a = func.call @k_fused_0(%x, %d) : (tensor<16xf32>, tensor<16xf32>) -> tensor<16xf32>
+  func.call @k_fused_1(%y) : (tensor<32xf32>) -> ()
+  func.call @k_fused_2(%a) : (tensor<16xf32>) -> ()
+}
+func.func @k_fused_0(%x: tensor<16xf32>, %d: tensor<16xf32>) {
+  return %x : tensor<16xf32>
+}
+"""
+    assert _call_peak(ir, "kernel") == 192
+    assert _call_peak(ir.replace("(%a)", "(%x)"), "kernel") == 128
+    assert _call_peak(ir.replace("(%x, %d)", "(%x, %x)"), "kernel") is None
+
+
+def test_dynamic_workspace_change_keeps_ub_and_drops_only_the_local_score(monkeypatch):
+    work = object()
+    source = du.Forecast(128, "absolute_baseline", 0, work=work)
+    monkeypatch.setattr(du, "Baselines", lambda *args, **kwargs: SimpleNamespace(forecast=lambda opts: source))
+    failure = SimpleNamespace(before_vf=None, options={a.DYNAMIC: True})
+    options = [{a.DYNAMIC: True, a.MODE: (("gm", n), ), a.VF: "max-parallel"} for n in (1, 2)]
+    monkeypatch.setattr(a, "backend_variants", lambda: iter(options))
+    monkeypatch.setattr(a, "cv_variants", lambda: iter([{a.DYNAMIC: True}]))
+    one, two = [row for _, row in a.predict([failure])]
+    assert one.work is work and two.work is None
+    assert one.peak == two.peak == 128
+
+
+def test_single_slot_requires_a_unique_copy_destination_and_same_split():
+    scope = SimpleNamespace(groups=[], banks=set(), vf_calls={0, 2}, entries=[], access={})
+    for name, uses in (("scratch", {0, 1}), ("slot", {1, 2})):
+        scope.entries.append(SimpleNamespace(entry_id=name, size_bytes=64, fixed_count=1, alias_group=None))
+        scope.access[name] = preplan.Access(0, uses=uses, loop=(0, 3))
+    lines = ["func.call @produce", "hivm.hir.copy ins(%scratch) outs(%slot)", "func.call @consume"]
+    scope.staged_outputs, scope.plain_slots = du.pipeline_storage.staged_outputs(scope, lines)
+    assert scope.plain_slots == {"slot"}
+    bank = du._Bank(0, 64, 32, "", None, 1, 128)
+    before = SimpleNamespace(plain=[bank], vector=[])
+    after = SimpleNamespace(plain=[], vector=[replace(bank, axis=1, copies=3)])
+    assert du._uniform_vector_slots(scope, before, after) == 3
+    after.vector[0] = replace(after.vector[0], logical=64)
+    assert du._uniform_vector_slots(scope, before, after) is None
+    scope.access["slot"].dma.add("store")
+    assert du.pipeline_storage.staged_outputs(scope, lines) == ({}, set())
+
+
+def test_vf_staging_requires_a_copy_to_each_bank():
+    scope = SimpleNamespace(groups=[{"a", "b"}], banks={"a", "b"}, vf_calls={0}, entries=[], access={})
+    for name, uses in (("tmp", {0, 1, 2}), ("a", {1}), ("b", {2})):
+        scope.entries.append(SimpleNamespace(entry_id=name, size_bytes=32, fixed_count=1, alias_group=None))
+        scope.access[name] = preplan.Access(0, uses=uses)
+    lines = ["func.call @vf", "hivm.hir.copy ins(%tmp) outs(%a)", "hivm.hir.copy ins(%tmp) outs(%b)"]
+    assert du.pipeline_storage.staged_outputs(scope, lines) == ({32: 1}, set())
+    scope.access["b"].uses = {1}
+    assert du.pipeline_storage.staged_outputs(scope, lines) == ({}, set())
+
+
+def test_handoff_tracks_accumulator_and_narrow_store_separately():
+    live = SimpleNamespace(vector_only=True, pointwise=True, start=0, end=3, store=False, size=128)
+    out = SimpleNamespace(vector_only=True, pointwise=True, start=4, end=5, store=True, size=64, op="arith.truncf")
+    product = SimpleNamespace(start=2, size=128)
+    storage = du.pipeline_storage
+    assert storage._handoff_width([live, out], [product]) == (128, 64)
+    assert storage._handoff_width([live, live, out], [product]) is None
+    out.op = "arith.addf"
+    assert storage._handoff_width([live, out], [product]) is None
+    plan = storage.StaticHandoff(resident=256, load=32, output=32, accumulator=64, depth=2)
+    entries = plan.entries(2, True, (du.LifeInterval(0, 5), ), 32)
+    assert [e.size_bytes for e in entries] == [256, 128, 192]
+
+
+def test_local_tail_alias_rejects_earlier_access_or_wrong_yield():
+    lines = [
+        "%a = memref.alloc()", "%r = scf.for %i = %l to %h step %s iter_args(%v = %a) -> (memref<8xf32>) {",
+        "%u = scf.if %cond -> (i32) {", "scf.yield %x", "} else {", "scf.yield %y", "}",
+        "%b = memref.alloc()", "func.call @vf(%v, %b)", "scf.yield %b", "}"
+    ]
+
+    def valid(body):
+        return preplan._is_direct_loop_alias(body, [(1, 10)], {"%a": (0, ), "%b": (7, )},
+                                             {"%a": [1, 8], "%b": [8, 9]}, 8, "%a", "%b", require_tail=True)
+
+    assert valid(lines)
+    for i, text in [(3, "scf.yield %v"), (5, "scf.yield %b"), (9, "scf.yield %v")]:
+        assert not valid(lines[:i] + [text] + lines[i + 1:])
+
+
+def test_schedule_cache_uses_baseline_route_and_full_adapter():
+    seen = []
+    pool = object.__new__(Baselines)
+    pool.lower, pool.schedules = True, {}
+    pool._prepare = lambda cv: ("one" if cv[1] <= 2 else "two", None)
+    model = SimpleNamespace(index=0, key=((False, ), ), compare=lambda text, active: seen.append((text, active)))
+    for depth in (1, 2, 3):
+        pool._compare(model, ((True, depth), ))
+    model.index = 1
+    pool._compare(model, ((True, 1), ))
+    assert seen == [("one", True), ("two", True), ("one", True)]
+
+
+def test_collapsed_exchange_preserves_the_local_writeback_interval():
+    scope = SimpleNamespace(cross_groups=[{"a", "b"}], vf_calls={4}, access={}, entries=[], alignment=32)
+    for name in ("a", "b"):
+        scope.access[name] = preplan.Access(0, uses={4, 7}, dma={"store"})
+        scope.entries.append(SimpleNamespace(entry_id=name, size_bytes=256))
+    store = du.pipeline_storage.exchange_store
+    assert store(scope, set()) is None
+    assert store(scope, {"a", "b"}) is None
+    output = store(scope, {"b"})
+    assert output.size_bytes == 256 and output.lifetimes == (du.LifeInterval(4, 7), )
+    prior = du.MemoryEntry("a", 256, (du.LifeInterval(0, 7), ), 32)
+    work = du.tile_work(scope, (prior, output))
+    assert (work.store_bytes, work.reads, work.writes) == (256, (256, ), (256, ))
+    assert du.tile_work(scope, (prior, replace(output, origin="alternate_cross"))) is None
+    scope.access["a"].uses.add(5)
+    assert store(scope, {"b"}) is None

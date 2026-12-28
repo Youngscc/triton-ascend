@@ -170,7 +170,8 @@ def _load_tuner(monkeypatch, config_count, failure):
         tuner.nargs = dict(zip(tuner.arg_names, args))
         return ("one", )
 
-    tuner.__dict__.update(cache={}, arg_names=["input"], _a5_adapter_rescue=True, _user_config_diagnostics=None,
+    tuner.__dict__.update(parser_mode=None, _resolve_kernel_type=lambda: "vector",
+                          cache={}, arg_names=["input"], _a5_adapter_rescue=True, _user_config_diagnostics=None,
                           _compile_failure_cache={}, _compile_failure_cache_lock=threading.Lock(),
                           _get_jit_compile_cache_key=lambda *a, config, **k: config, costmodel_options=None,
                           _inject_grid_num_tiles=noop, generate_key_and_configs=generate, prune_configs=original,
@@ -627,3 +628,216 @@ def test_unknown_and_overflow_are_never_bench_fallback(monkeypatch):
     assert batches == [["2"], ["3"]]
     assert tuner.ub_rescue_stats["ub_filtered"] == 2
     assert tuner.ub_rescue_stats["ub_eligible"] == 2
+
+
+def test_verified_compiler_inputs_merge_across_axes(monkeypatch):
+    tuner, _ = _load_tuner(monkeypatch, 1, "overflow")
+    ns = tuner._run_autotune.__globals__
+    Config = ns["Config"]
+    cvs = list(model.cv_variants())[:3]
+
+    def config(cv, stages=None, l1=1, l0c=1, gm=1, ub=1):
+        options = {**cv, model.AUTO: True}
+        if stages is None:
+            options[model.MODE] = tuple(zip(model.LAYERS, (gm, l1, l0c, ub)))
+        return Config(options, num_stages=stages)
+
+    pool = [
+        config(cvs[0]), config(cvs[0], l1=2), config(cvs[0], l0c=2), config(cvs[0], gm=2), config(cvs[0], ub=2),
+        config(cvs[0], 2), config(cvs[0], 3), config(cvs[1], 2), config(cvs[2], 3), config(cvs[1], l1=2)
+    ]
+    results = {
+        c: dict(cv_key=model.cv_key(c.kwargs), vector_only=True, static_equivalent=False, predicted_bytes=128,
+                candidate_id=i, baseline_id=0)
+        for i, c in enumerate(pool)
+    }
+    partition = ns["_unique_trials"]
+    assert partition(pool, results, model, {}) == pool
+    layouts = {model.cv_key(cvs[2]): model.cv_key(cvs[1])}
+    aliases = {}
+    unique = partition(pool, results, model, aliases, share=True, layouts=layouts)
+    assert unique == [pool[i] for i in (0, 3, 4, 5, 7, 9)]
+    assert aliases == {pool[1]: pool[0], pool[2]: pool[0], pool[6]: pool[5], pool[8]: pool[7]}
+    for row in results.values():
+        row["vector_only"] = False
+    results[pool[6]]["baseline_id"] = 1
+    assert partition(pool, results, model, {}, share=True) == pool
+
+
+def test_first_wave_prioritizes_cost_then_headroom_with_fallback(monkeypatch):
+    tuner, _ = _load_tuner(monkeypatch, 1, "overflow")
+    ns = tuner._run_autotune.__globals__
+    pool = [ns["Config"]({"id": i, model.VF: mode}) for i, mode in enumerate(
+        ["max-parallel", "max-parallel", "all-op", "ub-aware-op", "all-op"])]
+    costs = {
+        c: dict(tile_cycles=cycles, cv_key=(False, ), predicted_bytes=peak)
+        for c, cycles, peak in zip(pool, [100, 100, 80, 70, 60], [160, 128, 128, 128, 128])
+    }
+    scores = dict.fromkeys(pool, 1.)
+    scores[pool[4]] = 2.
+    primary, fallback = ns["_first_wave"](pool, scores, costs, limit=3)
+    assert primary == [pool[3], pool[2], pool[1]]
+    assert fallback == [pool[0], pool[4]]
+
+
+def test_default_wave_retries_deferred_only_after_failed_batch(monkeypatch):
+    tuner, _ = _load_tuner(monkeypatch, 1, "overflow")
+    tuner.costmodel_options = {"top_k": None}
+    batches = []
+
+    def bench(*args, configs, **kwargs):
+        batches.append(configs)
+        return {configs[0]: 1.} if len(batches) > 1 else {}
+
+    tuner._batch_bench = bench
+    tuner._run_autotune(0)
+    stats = tuner.ub_rescue_stats
+    assert stats["retained"] == len(batches[0]) <= 64
+    assert stats["deferred"] > 0
+    attempted = [c for batch in batches for c in batch]
+    assert len(set(attempted)) == len(attempted) == stats["ub_eligible"]
+    assert stats["retained"] + stats["deferred"] == stats["unique_trials"]
+    assert all(tuner.ub_rescue_results[c]["ub_eligible"] for c in attempted)
+
+
+def test_failed_request_uses_compiler_controls_not_predicted_size(monkeypatch):
+    tuner, _ = _load_tuner(monkeypatch, 1, "overflow")
+    key = tuner._run_autotune.__globals__["_request_key"]
+    original = {model.AUTO: True, model.STAGES: 2, model.VF: "max-parallel"}
+    assert key(original, model) == key(dict(original, num_stages=3), model)
+    assert key(original, model) != key(dict(original, vf_fusion_mode="ub-aware-op"), model)
+    mode = dict(gm=1, l1=2, l0c=2, ub=1)
+    assert key({model.MODE: mode}, model) == key({model.MODE: tuple(reversed(mode.items()))}, model)
+
+
+def test_manual_a5_rescue_resolves_parser_only_after_overflow(monkeypatch):
+    for status in ("success", "overflow"):
+        tuner, _ = _load_tuner(monkeypatch, 1, status)
+        calls = []
+        tuner._resolve_kernel_type = lambda: calls.append(True) or "mix"
+        tuner._run_autotune(0)
+        assert calls == ([True] if status == "overflow" else [])
+
+
+def test_a5_compact_grid_is_exactly_the_ub_subset():
+    layouts = list(model.cv_variants(compact=True))
+    modes = list(model.backend_variants(compact=True))
+    assert layouts == [cv for cv in model.cv_variants() if cv.get(model.SLOTS[2], 1) == 1]
+    assert modes == [b for b in model.backend_variants() if b.get(model.STAGES) != 3]
+    assert len(layouts) * len(modes) == 2052
+    assert len(list(model.backend_variants(compact=True, vector=True))) == 24
+    assert all(dict(b[model.MODE]).get("ub") in (1, 2) for b in modes if model.MODE in b)
+
+
+def test_a5_probe_and_reserved_exchange_routes():
+    from third_party.ascend.costmodel.ub.dual_ir import Forecast
+    opts = {model.DYNAMIC: False, model.PRELOAD: False}
+    f = model.Failure(300, 256, 'mix_mode = "mix"', opts, "unknown")
+    assert model.RescueSpace("vector", [f]).probe is None
+    assert not model.RescueSpace("vector", [f]).vector
+    assert not model.RescueSpace("mix", [f, f]).probe
+    mix = model.RescueSpace("mix", [f])
+    assert mix.probe == {**list(model.cv_variants(compact=True))[1], **next(model.backend_variants())}
+    missing = Forecast(None, "alternate_cross_mapping")
+    assert mix.screen(mix.probe, missing) == (True, "try_alternate_exchange")
+    deeper = {**mix.probe, model.SLOTS[1]: 2}
+    assert mix.screen(deeper, missing) is None
+    assert mix.screen(mix.probe, Forecast(None, "missing_baseline")) is None
+    assert mix.screen(mix.probe, Forecast(300, "absolute_projection")) is None
+
+
+def test_a5_probe_stops_early_or_retries_without_duplicate(monkeypatch):
+    tuner, _ = _load_tuner(monkeypatch, 1, "overflow")
+    ns = tuner._run_autotune.__globals__
+    monkeypatch.setitem(ns["_run_tiling"].__globals__, "_can_share_trials", lambda *args: True)
+    tuner.parser_mode = "mix"
+    tuner.costmodel_options = {"enable_ub": True, "top_k": None}
+    base = ns["Config"]({"BLOCK": 64}, num_stages=None)
+    failure = model.Failure(300, 256, 'mix_mode = "mix"', {model.DYNAMIC: False, model.PRELOAD: False}, "unknown")
+    probe = ns["_candidate"](base, model.RescueSpace("mix", [failure]).probe)
+    seen = []
+
+    def bench(*args, configs, **kwargs):
+        seen.extend(configs)
+        if len(seen) == 1 and fail:
+            raise ns["NoCompiledConfigs"]()
+        return {configs[0]: 1.0}
+
+    def plan(*args, **kwargs):
+        assert fail
+        source = list(model.cv_variants(compact=True))[1]
+        pool = [ns["_candidate"](base, {**source, **b}) for b in model.backend_variants(compact=True)]
+        return pool, [], {}, {c: {"vendor_seconds": None} for c in pool}
+
+    monkeypatch.setitem(ns["_run_tiling"].__globals__, "_plan_tiling", plan)
+    tuner._batch_bench = bench
+    for fail in (False, True):
+        tuner.ub_rescue_results = {}
+        seen.clear()
+        assert ns["_run_tiling"](tuner, (), {}, base, [failure], 0, model, ns["Counter"]())
+        assert seen[0] == probe
+        assert len(seen) == len(set(seen)) == (5 if fail else 1)
+
+
+def test_a5_split_probe_requires_headroom_and_no_source_loop(monkeypatch):
+    from third_party.ascend.costmodel.ub import dual_ir
+    scope = SimpleNamespace(entries=[SimpleNamespace(size_bytes=64)])
+    base = SimpleNamespace(models=[SimpleNamespace(vector_only=True, scopes=[scope])],
+                           forecast=lambda opts: dual_ir.Forecast(300, "absolute_projection"))
+    monkeypatch.setattr(dual_ir, "Baselines", lambda failures: base)
+    static = {model.DYNAMIC: False}
+    for capacity, loop, reserve in [(256, "", True), (128, "", False), (256, "scf.for ", False)]:
+        failure = model.Failure(400, capacity, 'mix_mode = "aiv"' + loop, static, "plan")
+        space = model.RescueSpace("vector", [failure])
+        assert space.reserve_split == reserve
+        if reserve:
+            assert space.probe[model.VF] == "ub-aware-op"
+            assert space.screen(space.probe, dual_ir.Forecast(400, "vf_outline_preview"))[0]
+
+
+@pytest.mark.parametrize("misses", [1, 2])
+def test_static_mix_changes_fusion_before_expansion(monkeypatch, misses):
+    tuner, _ = _load_tuner(monkeypatch, 1, "overflow")
+    ns = tuner._run_autotune.__globals__
+    runtime = ns["_run_tiling"].__globals__
+    monkeypatch.setitem(runtime, "_can_share_trials", lambda *args: True)
+    tuner.parser_mode = "mix"
+    tuner.costmodel_options = {"enable_ub": True, "top_k": None}
+    tuner.ub_rescue_results = {}
+    base = ns["Config"]({"BLOCK": 64}, num_stages=None)
+    opts = {model.DYNAMIC: False, model.PRELOAD: True}
+    failure = model.Failure(300, 256, 'mix_mode = "mix"', opts, "plan")
+    seen = []
+
+    def bench(*args, configs, **kwargs):
+        seen.extend(configs)
+        if len(seen) <= misses:
+            raise ns["NoCompiledConfigs"]()
+        return {configs[0]: 1.0}
+
+    def plan(*args, **kwargs):
+        assert misses == 2 and kwargs["space"].retry_static_pair
+        pool = [ns["_candidate"](base, {model.DYNAMIC: False, **b}) for b in model.backend_variants(compact=True)]
+        return pool, [], {}, {c: {"vendor_seconds": None} for c in pool}
+
+    monkeypatch.setitem(runtime, "_plan_tiling", plan)
+    tuner._batch_bench = bench
+    assert ns["_run_tiling"](tuner, (), {}, base, [failure], 0, model, ns["Counter"]())
+    assert len(seen) == len(set(seen)) == (2 if misses == 1 else 6)
+    assert [c.kwargs[model.VF] for c in seen[:2]] == ["max-parallel", "ub-aware-op"]
+    assert all(not c.kwargs[model.DYNAMIC] and not c.kwargs[model.PRELOAD] for c in seen[:2])
+    assert [tuner.ub_rescue_results[c]["candidate_id"][1] for c in seen[:2]] == [-1, -2]
+
+
+def test_two_failed_static_probes_limit_speculative_layouts():
+    opts = {model.DYNAMIC: False, model.PRELOAD: True}
+    f = model.Failure(300, 256, 'mix_mode = "mix"', opts, "plan")
+    s = model.RescueSpace("mix", [f])
+    grid = [{**cv, **b} for cv in model.cv_variants(compact=True) for b in model.backend_variants(compact=True)]
+    assert all(s.in_retry_set(g) for g in grid)
+    s.retry_static_pair = True
+    retry = [g for g in grid if s.in_retry_set(g)]
+    assert len(retry) == 2 * 3 * 2 * 3
+    assert {model.cv_key(g) for g in retry} == {(False, ), (True, 1, 1, 1, False)}
+    assert {dict(g.get(model.MODE, ())).get("gm") for g in retry} == {None, 1, 2}
+    assert all(g in retry for g in s.probes())

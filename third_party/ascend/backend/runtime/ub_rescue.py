@@ -130,7 +130,8 @@ def rescue(tuner, args, kwargs):
         base = copy.copy(config)
         base.kwargs = adapter.tiling_options(config.kwargs)
         base.num_stages = None
-        groups.setdefault(base, []).append(adapter.Failure(*overflow, *evidence))
+        request = {k: v for k, v in {**kwargs, **config.all_kwargs()}.items() if k in adapter.FIELDS}
+        groups.setdefault(base, []).append(adapter.Failure(*overflow, *evidence, request=request))
     # Detach the original set before any rescue compilation. Do not recurse
     # or cache the expanded pool's potentially very large failure IRs.
     tuner._ub_failures = {}
@@ -156,7 +157,7 @@ def rescue(tuner, args, kwargs):
     raise RuntimeError(f"Dual-IR rescue produced no valid timings: {summary}")
 
 
-def _can_share_vector(tuner, base, adapter):
+def _can_share_trials(tuner, base, adapter):
     # A hook or heuristic can specialize the request before the JIT sees it.
     if (base.pre_hook or getattr(base, "ubtune_cfg", None) or getattr(tuner, "user_defined_pre_hook", False)
             or getattr(tuner, "user_defined_post_hook", False) or set(tuner.arg_names).intersection(adapter.FIELDS)
@@ -166,31 +167,80 @@ def _can_share_vector(tuner, base, adapter):
     return isinstance(tuner.fn, JITFunction)
 
 
-def _unique_trials(pool, results, adapter, aliases):
-    """Group proven inactive CV requests before scoring and shortlisting."""
-    static = {c: results[c] for c in pool if results[c]["cv_key"] == (False, )}
-    if not static:
-        return pool
-    trials = []
-    layout = {*adapter.SLOTS, adapter.OUTER}
+def _effective_stages(stages, options, adapter):
+    # The A5 auto-multibuffer command tests num_stages == 1, not the depth.
+    if stages == 3 and options.get(adapter.AUTO) and adapter.MODE not in options:
+        return 2
+    return stages
+
+
+def _request_key(values, adapter):
+    params = dict(values)
+    stages = _effective_stages(params.pop(adapter.STAGES, None), params, adapter)
+    if params.get(adapter.DYNAMIC) and adapter.SLOTS[2] in params:
+        params[adapter.SLOTS[2]] = 1
+    if adapter.MODE in params and params[adapter.MODE] is not None:
+        params[adapter.MODE] = tuple(sorted(dict(params[adapter.MODE]).items()))
+    return stages, frozenset(params.items())
+
+
+def _unique_trials(pool, results, adapter, aliases, *, share=False, layouts=None):
+    """Only merge requests with the same effective compiler input and UB source."""
+    owners, trials = {}, []
+    cv_fields = {adapter.DYNAMIC, *adapter.SLOTS, adapter.OUTER}
     for config in pool:
         row = results[config]
+        if row["baseline_id"] is None:
+            trials.append(config)
+            continue
+        cv = row["cv_key"]
         if row["static_equivalent"]:
-            key = copy.copy(config)
-            key.kwargs = {k: v for k, v in config.kwargs.items() if k not in layout}
-            key.kwargs[adapter.DYNAMIC] = False
-            owner = static.get(key)
-            if (owner and owner["baseline_id"] is not None and owner["baseline_id"] == row["baseline_id"]
-                    and owner["predicted_bytes"] == row["predicted_bytes"]):
-                row["shared_with"] = owner["candidate_id"]
-                aliases[config] = key
-                continue
-        trials.append(config)
+            cv = (False, )
+        elif share and layouts and cv in layouts:
+            cv = layouts[cv]
+        options = {k: v for k, v in config.kwargs.items() if k not in cv_fields}
+        stages = config.num_stages
+        if share:
+            stages = _effective_stages(stages, options, adapter)
+            if cv == (False, ) and row["vector_only"] and adapter.MODE in options:
+                # A standalone AIV without ND2NZ / Fixpipe has no Cube-local consumers.
+                options[adapter.MODE] = tuple((k, v) for k, v in options[adapter.MODE] if k not in ("l1", "l0c"))
+        key = cv, stages, tuple(options.items()), row["baseline_id"], row["predicted_bytes"]
+        owner = owners.setdefault(key, config)
+        if owner is config:
+            trials.append(config)
+        else:
+            row["shared_with"] = results[owner]["candidate_id"]
+            aliases[config] = owner
     return trials
 
 
-def _run_tiling(tuner, args, launch, base, failures, group_id, adapter, summary):
-    from ..ub_capture import trial_scope
+def _first_wave(candidates, scores, results, limit=64):
+    """Spend one batch on distinct schedules. Preserve the rest for recovery."""
+
+    def priority(c):
+        row = results[c]
+        cycles = row.get("tile_cycles")
+        return scores[c], cycles if cycles is not None else math.inf, row["predicted_bytes"]
+
+    seen, primary, fallback = set(), [], []
+    for c in sorted(candidates, key=priority):
+        row = results[c]
+        # Keep CV layouts and local buffering depths represented even when
+        # the whole-kernel estimate is insensitive to them.
+        mode = dict(c.kwargs.get("multibuffer_mode", ()))
+        depth = mode.get("ub", 2 if c.kwargs.get("multibuffer") else 1)
+        family = (scores[c], row.get("tile_cycles"), row["cv_key"], depth, c.kwargs.get("enable_preload"),
+                  c.kwargs.get("vf_fusion_mode"))
+        if family in seen or len(primary) >= limit:
+            fallback.append(c)
+        else:
+            primary.append(c)
+            seen.add(family)
+    return primary, fallback
+
+
+def _plan_tiling(tuner, launch, base, failures, group_id, adapter, summary, *, space=None):
     from .costmodel_runtime import _materialize_costmodel_input, score_rescue_configs, select_costmodel_configs
 
     policy = tuner.costmodel_options or {}
@@ -198,6 +248,10 @@ def _run_tiling(tuner, args, launch, base, failures, group_id, adapter, summary)
     capacities = {f.capacity for f in failures}
     capacity = next(iter(capacities)) if len(capacities) == 1 else None
     seed = {}
+    canonical, layout_keys = {}, {}
+    use_ub = policy.get("enable_ub", True)
+    share = use_ub and _can_share_trials(tuner, base, adapter)
+    failed = {_request_key(f.request, adapter) for f in failures if share and f.request}
 
     def lower(options, base=base):
         summary["adapter_calls"] += 1
@@ -213,10 +267,14 @@ def _run_tiling(tuner, args, launch, base, failures, group_id, adapter, summary)
             summary["adapter_seconds"] += time.perf_counter() - started
         if active is not options[adapter.DYNAMIC]:
             summary["adapter_route_mismatch"] += 1
+        elif share and active and "cv_backend_key" in seed:
+            # These CV controls are consumed in TTAdapter. Compare full text,
+            # including module attributes, and retain only one key per layout.
+            cv = adapter.cv_key(options)
+            layout_keys[cv] = canonical.setdefault((text, seed["cv_backend_key"]), cv)
         return text, active
 
     started = time.perf_counter()
-    use_ub = policy.get("enable_ub", True)
 
     def projections():
         if not use_ub:
@@ -226,7 +284,8 @@ def _run_tiling(tuner, args, launch, base, failures, group_id, adapter, summary)
             return
         with ExitStack() as stack:
             seed["stack"] = stack
-            yield from adapter.predict(failures, lower=lower, verify_vector=_can_share_vector(tuner, base, adapter))
+            yield from adapter.predict(failures, lower=lower, verify_vector=share, space=space)
+        canonical.clear()
         summary["ttir_cache_hits"] += seed.get("hits", 0)
 
     rows = projections()
@@ -255,9 +314,15 @@ def _run_tiling(tuner, args, launch, base, failures, group_id, adapter, summary)
         if costs["vf_status"]:
             summary["vf_requests"] += 1
             summary["vf_evaluations"] += int(costs["vf_seconds"] > 0)
-        # Only an explicit opt-out bypasses the budget. Keep every row
-        # observable, including unknowns, but never retry rejected rows.
         eligible = not use_ub or (peak is not None and capacity is not None and peak <= capacity)
+        decision = space.screen(values, prediction) if space else None
+        if decision is not None:
+            eligible, reason = decision
+            summary[reason] += 1
+        if eligible and failed and _request_key(values, adapter) in failed:
+            eligible = False
+            reason = "confirmed_overflow"
+            summary["confirmed_overflow"] += 1
         if eligible:
             candidates.append(config)
         results[config] = {
@@ -265,11 +330,14 @@ def _run_tiling(tuner, args, launch, base, failures, group_id, adapter, summary)
             "compile_status": "not_attempted",
             "static_equivalent": getattr(prediction, "static_equivalent", False),
             "shared_with": None,
+            "vector_only": getattr(prediction, "vector_only", False),
+            "work": getattr(prediction, "work", None),
             "cv_key": cv,
             "subblock_binding": getattr(prediction, "binding", "unknown"),
             "candidate_id": (group_id, request_id),
             "baseline_id": (group_id, prediction.source) if prediction and prediction.source is not None else None,
             "reason": reason,
+            "projection_reason": prediction.reason if prediction else None,
             "direct_bytes": peak,
             "predicted_bytes": peak,
             "capacity_bytes": capacity,
@@ -280,42 +348,64 @@ def _run_tiling(tuner, args, launch, base, failures, group_id, adapter, summary)
     summary["ub_eligible"] += len(candidates)
     summary["ub_filtered"] += len(results) - len(candidates)
     aliases = {}
-    candidates = _unique_trials(candidates, results, adapter, aliases)
+    candidates = _unique_trials(candidates, results, adapter, aliases, share=share, layouts=layout_keys)
     summary["shared_trials"] += len(aliases)
     summary["unique_trials"] += len(candidates)
     summary["expansion_seconds"] += time.perf_counter() - started
     started = time.perf_counter()
-    if candidates and policy.get("enable_perf", True):
+    if space is None and candidates and policy.get("enable_perf", True):
         scores, keys = score_rescue_configs(tuner.fn, base, tuner.nargs, launch, candidates, policy, summary,
                                             costs=results)
 
+    if space is not None:
+        candidates.sort(key=lambda c: space.priority(results[c]))
     summary["score_seconds"] += time.perf_counter() - started
     summary["scored"] += len(scores)
     # The optional performance shortlist and its fallback stay inside the UB budget.
     primary, fallback = candidates, []
     ratio = policy.get("top_k", 1.0)
     if scores and not (isinstance(ratio, float) and ratio == 1.0):
-        primary, fallback = select_costmodel_configs([c for c in candidates if c in scores], scores, keys, ratio)
-        primary.extend(config for config in candidates if config not in scores)
+        scored = [c for c in candidates if c in scores]
+        if ratio is None:
+            primary, fallback = _first_wave(scored, scores, results)
+        else:
+            scored.sort(key=lambda c: results[c].get("tile_cycles", math.inf))
+            primary, fallback = select_costmodel_configs(scored, scores, keys, ratio)
+        primary.extend(c for c in candidates if c not in scores)
+    summary["deferred"] += len(fallback)
     summary["retained"] += len(primary)
     for config, row in results.items():
-        row["predicted_us"] = scores.get(aliases.get(config, config))
+        owner = aliases.get(config, config)
+        row["predicted_us"] = scores.get(owner)
+        row["tile_cycles"] = results[owner].get("tile_cycles")
+        row.pop("work")
         row["attempted"] = False
         row["model_total_seconds"] = row["prediction_seconds"] + row["ttir_seconds"] + row["score_seconds"]
+    return primary, fallback, aliases, results
+
+
+def _bench_pools(tuner, args, launch, pools, aliases, results, summary, *, early_stop=False):
+    from ..ub_capture import trial_scope
+    batch_size = 4 if early_stop else 64
     tuner.ub_rescue_results.update(results)
+    use_ub = (tuner.costmodel_options or {}).get("enable_ub", True)
     timings = {}
+    submitted = []
     # Bound the number of concurrently live compiler futures.
     started = time.perf_counter()
     # Keep trial options out of the winner, frontend lowering and normal JIT cache.
     trial = dict(launch, ascend_ub_trial="expanded") if use_ub else launch
     tuner._in_ub_rescue = True
     try:
-        for pool in (primary, fallback):
+        for pool in pools:
             if timings:
                 break
-            for start in range(0, len(pool), 64):
-                batch = pool[start:start + 64]
+            for start in range(0, len(pool), batch_size):
+                if timings and early_stop:
+                    break
+                batch = pool[start:start + batch_size]
                 for config in batch:
+                    submitted.append(results[config])
                     results[config]["attempted"] = True
                     results[config]["compile_status"] = "pending"
                 try:
@@ -333,8 +423,54 @@ def _run_tiling(tuner, args, launch, base, failures, group_id, adapter, summary)
         for config, owner in aliases.items():
             if results[owner]["attempted"]:
                 results[config]["compile_status"] = "shared_trial"
-        summary["vendor_seconds"] += sum(row["vendor_seconds"] or 0.0 for row in results.values())
-        summary["vendor_calls"] += sum(row["vendor_seconds"] is not None for row in results.values())
+        summary["vendor_seconds"] += sum(row["vendor_seconds"] or 0.0 for row in submitted)
+        summary["vendor_calls"] += sum(row["vendor_seconds"] is not None for row in submitted)
     summary["bench_seconds"] += time.perf_counter() - started
     summary["benchmarked"] += len(timings)
     return timings
+
+
+def _run_tiling(tuner, args, launch, base, failures, group_id, adapter, summary):
+    policy = tuner.costmodel_options or {}
+    mode = getattr(tuner, "parser_mode", None)
+    space = None
+    probes = {}
+    # Explicit shortlists, hooks and user-defined operands keep their own semantics.
+    if (policy.get("enable_ub", True) and policy.get("top_k") is None and mode in ("vector", "mix", "cube")
+            and _can_share_trials(tuner, base, adapter)):
+        started = time.perf_counter()
+        space = adapter.RescueSpace(mode, failures)
+        summary["ast_" + mode] += 1
+        summary["screen_seconds"] += time.perf_counter() - started
+        failed = {_request_key(f.request, adapter) for f in failures if f.request}
+        for request in space.probes():
+            if _request_key(request, adapter) in failed:
+                continue
+            probe = _candidate(base, request)
+            row = dict(candidate_id=(group_id, -1 - len(probes)), reason="initial_probe", attempted=False,
+                       ub_eligible=True, cv_key=adapter.cv_key(request), shared_with=None, predicted_over=None,
+                       vendor_seconds=None, predicted_bytes=None, capacity_bytes=space.capacity)
+            probes[probe] = row
+            summary["probes"] += 1
+            timings = _bench_pools(tuner, args, launch, ([probe], ), {}, {probe: row}, summary, early_stop=True)
+            if timings:
+                summary["probe_hits"] += 1
+                return timings
+        # Both static VF alternatives missed. Retry a small, diverse set of
+        # single-buffer layouts before moving to the next tiling.
+        space.retry_static_pair = len(probes) == 2
+        if space.retry_static_pair:
+            summary["bounded_mix_retries"] += 1
+
+    primary, fallback, aliases, results = _plan_tiling(tuner, launch, base, failures, group_id, adapter, summary,
+                                                      space=space)
+    for probe, row in probes.items():
+        # Preserve every attempted row and its cost, even if the projection rejects it.
+        if probe in primary:
+            primary.remove(probe)
+        results[probe].update(row)
+    pools = (primary, fallback)
+    if space and space.vector and not probes:
+        # Try the lowest projected AIV peak before submitting the rest of the batch.
+        pools = (primary[:1], primary[1:], fallback)
+    return _bench_pools(tuner, args, launch, pools, aliases, results, summary, early_stop=space is not None)

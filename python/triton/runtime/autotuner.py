@@ -103,7 +103,7 @@ class Autotuner(KernelInterface):
                 top_k = policy.get("top_k", 1.0)
                 if not ((type(top_k) is int and top_k > 0) or (type(top_k) is float and 0 < top_k <= 1)):
                     raise ValueError("costmodel top_k must be a positive integer or a ratio in (0, 1]")
-                self.costmodel_options = {**policy, "top_k": top_k}
+                self.costmodel_options = dict(policy)
 
         self.fn = fn
         self.base_fn = fn

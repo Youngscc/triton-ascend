@@ -5,11 +5,12 @@ import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 
-from . import preplan, subblock
+from . import pipeline_storage, preplan, subblock
 from .adapter import AdapterModel, _SHAPE, cv_key
 from .memory_planner import plan_lite
 from .model_types import LifeInterval, MemoryEntry, UnsupportedModelError
 from .parameters import AUTO, DYNAMIC, MODE, OUTER, PRELOAD, SLOTS, STAGES, VF
+from .trial import TileWork, tile_work
 
 
 @dataclass(frozen=True)
@@ -22,6 +23,8 @@ class Forecast:
     vf_seconds: float = 0.0
     vf_status: str = ""
     static_equivalent: bool = False
+    vector_only: bool = False
+    work: TileWork | None = None
 
 
 def _key(options):
@@ -271,8 +274,21 @@ def _live_bytes(objects, *, exclude_largest=False, resident=None):
     return peak
 
 
+def _fanout_bytes(buffers, resident):
+    fanout = (o for o in buffers if o.pointwise and o.vector_only and o.users > 1 and not o.store and not o.staged)
+    return _live_bytes(fanout, resident=resident)
+
+
 def _uniform_vector_slots(scope, before, after=None):
     """Check a complete, uniform slot change even if only some AIV tiles split."""
+    if before and before.plain and not before.vector and not scope.banks and after is not None:
+        source = Counter(b.size for b in before.plain)
+        target = after.vector + after.plain
+        counts = {b.copies for b in target}
+        if (source == scope.staged_outputs and len(scope.plain_slots) == len(before.plain) and len(counts) == 1
+                and Counter((b.logical, b.size) for b in before.plain) == Counter((b.logical, b.size) for b in target)):
+            return counts.pop()
+        return None
     if not before or not before.vector or before.plain or scope.ambiguous_groups:
         return None
     if (len(scope.groups) != len(before.vector) or sum(map(len, scope.groups)) != len(scope.banks)
@@ -311,7 +327,7 @@ def _uniform_vector_slots(scope, before, after=None):
 class _Schedule:
     """Project observed banks into one baseline HIVM function, not requested counts."""
 
-    def __init__(self, scope, before, after, active, paired=False):
+    def __init__(self, scope, before, after, active, paired=False, replace_exchanges=False):
         self.replaced = set()
         self.extra = []
         self.single = set()
@@ -321,6 +337,9 @@ class _Schedule:
         self.vf_reserve = None
         self.static_prefetch = 0
         self.static_live = None
+        self.static_handoff = None
+        self.dynamic_handoff = None
+        self.exchange_store = None
         self.pipeline_loads = False
         self.static_stores = set()
         self.binding = "unknown"
@@ -338,9 +357,10 @@ class _Schedule:
                     # Advisory estimate for a changed partition. Never subtract
                     # any baseline VF outputs. Budget live vector fan-out that
                     # may need to be materialized across new VF boundaries.
-                    self.vf_reserve = _live_bytes(
-                        o for o in buffers
-                        if o.pointwise and o.vector_only and o.users > 1 and not o.store and not o.staged)
+                    # A VF result explicitly copied into each rotating bank
+                    # already owns a staging allocation in the source graph.
+                    resident = scope.staged_outputs if active and _uniform_vector_slots(scope, before, after) else None
+                    self.vf_reserve = _fanout_bytes(buffers, resident)
             elif not vector and all(e.entry_id in scope.cross for e in scope.entries):
                 # Cube-side vector broadcasts into L1 do not own extra UB.
                 self.vf_reserve = 0
@@ -367,8 +387,21 @@ class _Schedule:
             if scope.banks or not (after.cross or after.vector):
                 raise UnsupportedModelError("alternate_slot_mapping")
             banks = list(after.cross.values())
+            if replace_exchanges:
+                self.replaced.update(k for k, f in scope.access.items() if f.coupled)
+                self.extra.extend(banks)
+                banks = []
             if vector:
                 banks += after.vector + after.plain
+            if replace_exchanges and not vector and all(f.coupled for f in scope.access.values()):
+                self.vf_reserve = 0
+            if replace_exchanges and vector and scope.static_bridge and banks:
+                name, producer = scope.static_bridge
+                # Explicit vector banks replace a static multi-slot handoff.
+                # Their producer still needs one tile per result for the copy.
+                self.replaced.add(name)
+                self.dynamic_handoff = producer, sum(b.size for b in banks)
+                self.vf_reserve = _fanout_bytes(after.front.buffers, Counter(b.size for b in banks))
             for bank in banks:
                 matched = [
                     e for e in scope.entries if (bank.coupled and scope.access[e.entry_id].coupled == bank.coupled) or (
@@ -389,6 +422,8 @@ class _Schedule:
         if vector:
             self._vector(scope, before, after, paired)
         self._cross(scope, before, after)
+        if paired and vector and scope.staged_outputs and scope.cross & self.replaced:
+            self.exchange_store = pipeline_storage.exchange_store(scope, self.replaced)
 
     def _static_transfers(self, scope, before, front):
         buffers = front.buffers
@@ -472,6 +507,8 @@ class _Schedule:
                     self.static_stores.add(e.entry_id)
             if scale > 1:
                 pending = self._unmatched_loads(scope, pending, front.load_shapes, scale)
+                self.static_handoff = pipeline_storage.to_static(scope, before, products, buffers, scale,
+                                                                 self.static_stores)
         # Reserve the largest loop-local GM load crossing a vector operation.
         # Direct Cube inputs can bypass UB. Existing DMA tiles are budgeted
         # independently, so never reserve an identical load twice.
@@ -510,6 +547,12 @@ class _Schedule:
     def _vector(self, scope, before, after, paired):
         # Use geometry multisets, not temporary SSA names. AIV splitting
         # sometimes reverts. Compare both projected and original geometry.
+        if paired and before.plain and after.vector:
+            depth = _uniform_vector_slots(scope, before, after)
+            if depth:
+                for k in scope.plain_slots:
+                    self.resized[k] = depth, frozenset((k, ))
+                return
         families = [_family_key(scope.entries, group) for group in scope.groups]
         if None in families:
             raise UnsupportedModelError("vector_slot_mapping")
@@ -632,6 +675,9 @@ class _Schedule:
     def apply(self, scope, entries, requested, reserve_vf):
         _, ub, preload, _ = requested
         lifetime = (LifeInterval(0, max(e.lifetimes[0].end for e in scope.entries)), )
+        if self.static_handoff and self.binding == "split":
+            extra = preload or (reserve_vf and requested[3] == "ub-aware-op")
+            return self.static_handoff.entries(ub, extra, lifetime, scope.alignment)
         result = []
         for entry in entries:
             if entry.entry_id in self.single:
@@ -641,6 +687,8 @@ class _Schedule:
                 copies, group = self.resized[entry.entry_id]
                 intervals = [e.lifetimes[0] for e in scope.entries if e.entry_id in group]
                 union = LifeInterval(min(i.start for i in intervals), max(i.end for i in intervals))
+                if entry.entry_id in scope.plain_slots:
+                    union = LifeInterval(*scope.access[entry.entry_id].loop)
                 entry = replace(entry, fixed_count=copies, lifetimes=(union, ), origin="vector_select")
             if entry.entry_id in self.tile_sizes:
                 entry = replace(entry, size_bytes=self.tile_sizes[entry.entry_id], origin="subblock_" + entry.origin)
@@ -650,7 +698,13 @@ class _Schedule:
             result.append(
                 MemoryEntry(f"cv_bank_{index}", bank.size, lifetime, bank.alignment, multiplicity_kind="fixed",
                             fixed_count=bank.copies, origin=origin))
+        if self.exchange_store:
+            result.append(self.exchange_store)
         scratch = dict(self.scratch)
+        if self.dynamic_handoff:
+            producer, size = self.dynamic_handoff
+            result.append(MemoryEntry("cv_staging", size, (LifeInterval(producer, producer), ), scope.alignment,
+                                      origin="cv_staging"))
         if self.static_live and not self.tile_sizes and not reserve_vf:
             live, exchange = self.static_live
             dma = sum(e.size_bytes * (ub - 1) for e in scope.entries if scope.access[e.entry_id].dma and (
@@ -755,6 +809,7 @@ class _Scope:
         self.explicit_pipeline_copies = False
         self.constant_fills = frozenset(fills or ())
         lines = fn.splitlines()
+        self.vf_calls = {i for i, line in enumerate(lines) if "func.call @" in line and "hivm.vector_function" in line}
         initial = _initial_selects(lines, self.entries, self.access, groups, fills)
         self.initial_cross = set().union(*initial)
         groups = [g for g in groups if g not in initial]
@@ -860,6 +915,11 @@ class _Scope:
                     and all(not e.alias_group and e.fixed_count == 1 for e in self.entries if e.entry_id in group)):
                 self.selects.update(dict.fromkeys(group, group))
         self.banks = set().union(*self.groups)
+        self.staged_outputs, self.plain_slots = Counter(), set()
+        if self.groups or self.cross_groups:
+            self.staged_outputs, self.plain_slots = pipeline_storage.staged_outputs(self, lines)
+        self.static_bridge = (pipeline_storage.static_bridge(self, front.buffers)
+                              if binding == "split" and not front.coupled else None)
 
     def _owns_pipeline_copies(self, capacity):
         # Infer independent pipeline ownership only when the observed
@@ -991,7 +1051,10 @@ class _Scope:
                     origin = "ub_to_l1"
             transfer = origin == "ub_to_l1" or ((self.cross or self.to_l1) and facts.marked
                                                 and origin in ("dma", "preload"))
-            if facts.loop and (transfer or (count > 1 and origin != "observed")):
+            # Static cross-core slots rotate through the same outer loop as
+            # the banked handoff. Uses in different inner loops can overlap.
+            rotating = self.static_bridge and not active and (facts.coupled or name == self.static_bridge[0])
+            if facts.loop and (rotating or transfer or (count > 1 and origin != "observed")):
                 start, end = facts.loop
                 interval = LifeInterval(min(start, interval.start), max(end, interval.end))
             if active and old_cv[0] and self.cross and facts.pipeline_alias:
@@ -1102,8 +1165,28 @@ class _Baseline:
             raise UnsupportedModelError("missing_ub_objects")
         if not self.front.mixed and self.key[0][0] and any(scope.groups for scope in self.scopes):
             self.front.mixed = True
+        self.vector_only = (len(self.scopes) == 1 and self.scopes[0].standalone_vector and not self.front.mixed
+                            and not re.search(r"nd2nz|fixpipe|address_space<(?:cbuf|l1|l0c)>", failure.preplan, re.I))
         self.plans = {}
         self.pressure = {}
+
+    def _same_exchange_family(self, after):
+        # Static TCB IDs are assigned by NPUIR. DynamicCV numbers its own
+        # exchanges (including L1), so IDs can shift across the two routes.
+        # Replace the whole family only if both halves independently match
+        # the complete multiset of logical UB tiles. Keep the new physical sizes.
+        if self.key[0][0] or self.front.coupled or len(self.scopes) != 2 or self.binding != "split":
+            return False
+        sizes = Counter(bank.logical for bank in after.cross.values())
+        if not sizes:
+            return False
+        for scope in self.scopes:
+            exchange = [e for e in scope.entries if scope.access[e.entry_id].coupled]
+            if any(e.alias_group or e.fixed_count != 1 for e in exchange):
+                return False
+            if Counter(e.size_bytes for e in exchange) != sizes:
+                return False
+        return True
 
     def compare(self, ir, active):
         after = _Layout(ir, active, self.names, self.alignment)
@@ -1115,8 +1198,10 @@ class _Baseline:
             self.layout = _Layout(self.ir, True, self.names, self.alignment, self.front)
         if len(self.scopes) > 1 and {s.name for s in self.scopes} != {after.name + "_mix_aic", after.name + "_mix_aiv"}:
             raise UnsupportedModelError("alternate_scope_ambiguous")
+        replace_exchanges = active and self._same_exchange_family(after)
         schedules = {
-            scope.name: _Schedule(scope, self.layout, after, active, paired=len(self.scopes) == 2)
+            scope.name: _Schedule(scope, self.layout, after, active, paired=len(self.scopes) == 2,
+                                  replace_exchanges=replace_exchanges)
             for scope in self.scopes
         }
         binding = self.binding
@@ -1262,8 +1347,12 @@ class _Baseline:
                 plan = place(entries)
                 if plan.predicted_peak_bytes is None or plan.predicted_peak_bytes <= self.capacity:
                     break
-        if (scope.cross_groups and scope.name.endswith("_mix_aiv") and plan.predicted_peak_bytes is not None
-                and plan.predicted_peak_bytes > self.capacity):
+        # A static-to-dynamic projection can also acquire explicit slots.
+        # Under pressure its single-consumer store need not retain the
+        # static pipeline's second DMA copy. Keep the read side intact.
+        projected = any(e.origin == "cv_staging" for e in entries)
+        if ((scope.cross_groups or projected) and scope.name.endswith("_mix_aiv")
+                and plan.predicted_peak_bytes is not None and plan.predicted_peak_bytes > self.capacity):
             # Under pressure, try serial DMA before exchange reuse. A
             # speculative second copy of an entire loop-carried output is
             # unnecessary when its peer already occupies that storage.
@@ -1274,7 +1363,8 @@ class _Baseline:
                            and entry.alias_group == entry.entry_id and not facts.marked
                            and original[entry.entry_id].fixed_count == 1)
                 if (facts and facts.dma and facts.loop and not facts.protected and (not entry.alias_group or carried)
-                        and entry.origin == "dma" and entry.fixed_count == 2):
+                        and entry.origin == "dma" and entry.fixed_count == 2
+                        and (not projected or facts.dma == {"store"} and len(facts.uses) == 2)):
                     entry = replace(entry, fixed_count=1, origin="serialized_dma")
                 compact.append(entry)
             if compact != list(entries):
@@ -1335,6 +1425,7 @@ class _Baseline:
         peak = 0
         trace = []
         first_failure = None
+        work = None
         static_preload = not schedules and self._static_preload(key)
         for scope in self.scopes:
             schedule = schedules[scope.name] if schedules else None
@@ -1357,6 +1448,8 @@ class _Baseline:
             if cache_key not in self.plans:
                 self.plans[cache_key] = self._place(scope, entries, project)
             entries, plan = self.plans[cache_key]
+            if scope.vf_calls:
+                work = tile_work(scope, entries)
             if plan.predicted_peak_bytes is None:
                 raise UnsupportedModelError("placement_failed")
             peak = max(peak, plan.predicted_peak_bytes)
@@ -1380,15 +1473,19 @@ class _Baseline:
                             for k, v in scope.access.items()
                         }))
         binding = next(iter(schedules.values())).binding if schedules else self.binding
+        details = dict(work=work, vector_only=self.vector_only)
         if first_failure is not None:
-            return Forecast(first_failure, "preload_exchange_overflow", self.index, tuple(trace), binding)
+            return Forecast(first_failure, "preload_exchange_overflow", self.index, tuple(trace), binding, **details)
         if schedules:
             if key[3] != self.key[3] and any(s.vf_reserve is not None for s in schedules.values()):
-                return Forecast(peak, "alternate_cv_vf_estimate", self.index, tuple(trace), binding)
+                # A storage projection alone cannot determine the new VF
+                # call count. Only a matching partition replay can supply it.
+                return Forecast(peak, "alternate_cv_vf_estimate", self.index, tuple(trace), binding,
+                                vector_only=self.vector_only)
             reason = "subblock_row_projection" if binding == "split" and self.binding == "reverted" else "alternate_cv_projection"
-            return Forecast(peak, reason, self.index, tuple(trace), binding)
+            return Forecast(peak, reason, self.index, tuple(trace), binding, **details)
         return Forecast(peak, "absolute_projection" if key != self.key else "absolute_baseline", self.index,
-                        tuple(trace), self.binding)
+                        tuple(trace), self.binding, **details)
 
 
 def _matches_static_revert(static, reverted):
@@ -1497,17 +1594,20 @@ class Baselines:
                 return None
         elif not self.lower:
             return None
-        key = (model.index, cv)
+        text, reason = (model.ir, None) if same else self._prepare(cv)
+        if reason:
+            raise UnsupportedModelError(reason)
+        # compare consumes the actual IR and route. Different slot requests
+        # can produce identical IR, including the module attributes.
+        key = (model.index, cv[0], text)
         if key not in self.schedules:
-            text, reason = (model.ir, None) if same else self._prepare(cv)
             schedule = None
-            if not reason:
-                try:
-                    schedule = model.compare(text, cv[0])
-                except UnsupportedModelError as error:
-                    reason = str(error).partition(" for ")[0].replace(" ", "_")
-                except (ValueError, TypeError, IndexError, KeyError, OverflowError):
-                    reason = "unsupported_alternate_ir"
+            try:
+                schedule = model.compare(text, cv[0])
+            except UnsupportedModelError as error:
+                reason = str(error).partition(" for ")[0].replace(" ", "_")
+            except (ValueError, TypeError, IndexError, KeyError, OverflowError):
+                reason = "unsupported_alternate_ir"
             self.schedules[key] = (schedule, reason)
         schedule, reason = self.schedules[key]
         if reason:

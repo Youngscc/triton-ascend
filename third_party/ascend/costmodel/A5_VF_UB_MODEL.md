@@ -41,7 +41,8 @@
 ```mermaid
 flowchart TD
     A["原调优池全部确认 UB 超限"] --> B["选择 tiling 和匹配的失败基线"]
-    B --> C["按 CV 键取得结构，必要时只补到 TTAdapter"]
+    B --> S["生成时静态剪枝<br/>按失败 IR 和试探结果<br/>做建模前动态剪枝"]
+    S --> C["按 CV 键取得结构，必要时只补到 TTAdapter"]
     C --> D["双 IR 基础预测，应用多缓冲与预取"]
     D --> E{"已有同布局同 VF 基线？"}
     E -->|有| I["沿用基础预测"]
@@ -51,13 +52,13 @@ flowchart TD
     G --> H{"能建立对象对应关系？"}
     H -->|能| J["更新对象图，重新排布并求峰值"]
     H -->|证据不足| I
-    J --> K{"峰值已知且不超过容量？"}
+    J --> K{"建模后动态剪枝<br/>通过筛选？"}
     I --> K
     K -->|是| L["共享等价试编译，按策略评分和测速"]
     K -->|否| M["记录超限或未知，默认不送编"]
 ```
 
-1. [ub_rescue.py](../backend/runtime/ub_rescue.py) 将相同 tiling 的原始失败归组。每个尝试的 tiling 共 6,270 个逻辑请求，按组隔离缓存。
+1. [ub_rescue.py](../backend/runtime/ub_rescue.py) 将相同 tiling 的原始失败归组。每组[通用静态剪枝](A5_STATIC_PRUNING.md)将候选从 6,270 项缩至 2,052 项。试探成功可跳过枚举，按组隔离缓存。
 2. [adapter.predict](ub/adapter.py) 先调用 [Baselines.forecast](ub/dual_ir.py)。对非默认 VF 且有快照与工具时，再调用 [RescuePartitions.resolve](ub/vf_partition.py)。同布局同档已有直接基线时保留原结果。若已报告基线冲突，不借重放覆盖冲突。
 3. 按有效 CV 键寻找 `max-parallel` 来源。优先匹配 UB 份数和预取状态。多个同级可用来源的峰值不一致时，置为 `baseline_conflict`，记录 `vf_conflict`。不会挑选最小峰值。
 4. 缺少工具、快照或映射时，保留双 IR 路径已有的结论。若它也不支持当前变化，峰值保持未知。对于没有同布局来源的跨 CV 变化，只有基础模型具备相应临时空间证据时才能作出估计。
@@ -122,7 +123,7 @@ for config, row in tuner.ub_rescue_results.items():
 - `prediction_seconds` 包括前端补编译、VF 解析及重放、其他 UB 建模和请求生成。共享工作记在首次需要它的候选上。后续请求的 `vf_seconds=0` 可能表示命中缓存。
 - `model_total_seconds` 额外包括 TTIR 准备及性能评分。不包含试编译和 do_bench。候选进入后端的时间不能再加到包含它的工作线程时间上。
 - `reason` 解释预测来源，`vf_status` 说明 VF 求值发生了什么。结合 `shared_with`、`attempted` 和 `compile_status` 区分预测复用、试编译合并与真正的后端调用。原始池成本在 `tuner.ub_original_costs`。
-- 默认候选比例为 1.0，UB 允许的独立代表均有测速资格。当前 TTIR 评分不单独编码 VF 模式。不能由相同分数推断执行耗时或 UB 一致。
+- [首轮选择](A5_RESCUE_SELECTION.md)使用 TTIR 整核估时和同布局 VF 调用与私有边的局部开销。查看 `tile_cycles`、`vf_calls` 和 `vf_edge_delta_bytes`。显式指定 `top_k=1.0` 可实测全部独立合格项。
 
 ## 6. 验证、依赖和故障排查
 

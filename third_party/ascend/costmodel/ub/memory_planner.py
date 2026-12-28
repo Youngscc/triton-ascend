@@ -180,6 +180,14 @@ def plan_lite(
             prune_allowed=True,
         )
 
+    # Every aligned byte is simultaneously live. No ordering can improve on
+    # the sequential span for this graph. The caller may still change aliases
+    # or lifetimes under pressure, so this is not a cross-config proof.
+    if not entry_graph_complete and live_lower_bound == no_reuse_required:
+        return PlanLiteResult(status="partial_projection", no_reuse_required_bytes=no_reuse_required,
+                              live_lower_bound_bytes=live_lower_bound, predicted_peak_bytes=live_lower_bound,
+                              placements=tuple(sequential), proof=None, reliable=False, prune_allowed=False)
+
     orderings = [
         sorted(expanded, key=lambda entry: (entry.order, entry.copy_index)),
         sorted(expanded, key=lambda entry: (-entry.size_bytes, entry.order, entry.copy_index)),

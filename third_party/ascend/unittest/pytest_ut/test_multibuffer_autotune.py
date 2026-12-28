@@ -100,8 +100,8 @@ def test_default_rescue_policy_only_on_a5(tuning, arch, enabled):
     key = tuning.generate_key_and_configs(tuner, SimpleNamespace(dtype="float32"))
     assert tuner._a5_adapter_rescue == enabled
     if enabled:
-        assert tuner.costmodel_options == {"enable_ub": True, "enable_perf": True, "top_k": 1.0}
-        assert key[-1] == ("a5_adapter_rescue", (arch, "ub-first-v3"))
+        assert tuner.costmodel_options == {"enable_ub": True, "enable_perf": True, "top_k": None}
+        assert key[-1] == ("a5_adapter_rescue", (arch, "ub-ast-v5"))
     else:
         assert tuner.costmodel_options is None
 

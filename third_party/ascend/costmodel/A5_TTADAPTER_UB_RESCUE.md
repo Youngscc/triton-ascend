@@ -2,39 +2,47 @@
 
 Ascend 950PR · 运行时设计与离线验证
 
-**原始配置有一条能够正常执行，就沿用原来的寻优流程。全部原始配置都因 UB 超限失败时，TA 才取原有 tiling 与三类编译特性的默认档位做笛卡尔积，用规划前 HIVM 和同一次编译的 TTAdapter 估算 UB，用 TTIR 预测耗时。默认只送编有明确预测且不超过容量的扩增候选，成功的候选由原有 do_bench 测速。** 不需要在算子中设置 costmodel 策略。20% 为离线精度目标。运行时可用同布局的 VF 重放结果筛选候选。VfSimulator 指令检查只用于离线分析。详见 [VF 融合建模原理与示例](A5_VF_UB_MODEL.md)。
+**原始池中的每个配置都确认 UB 溢出，才会触发扩展。** 固定输入和 tiling，通过改变编译选项寻找可运行的配置。参数为何能删、各步还剩多少，见 [A5 静态剪枝（6,270 → 2,166 → 2,052）](A5_STATIC_PRUNING.md)。
 
 ## 1. 触发与数据流
 
+下图以开启 UB 模型的普通 A5 JIT 为例。绿色表示由编译器参数语义决定的静态剪枝。蓝色表示依赖当前算子或预测结果的动态剪枝。虚线框标出后续按 IR 增加规则的位置。
+
 ```mermaid
+%%{init: {"flowchart": {"nodeSpacing": 34, "rankSpacing": 26, "wrappingWidth": 255, "padding": 10}}}%%
 flowchart TD
-    A["原始配置，保留用户的常规寻优流程"] --> B{"是否全部确认 UB overflow"}
-    B -->|否| C["正常执行或保留原始错误"]
-    B -->|是| D["采集 TTAdapter、规划前 HIVM、容量及可用的 VF 前快照"]
-    D --> P["按每组最小 requires − available 升序排列，取下一组 tiling"]
-    P --> E["当前 tiling × MultiBuffer × CV Pipeline × VF Fusion"]
-    E --> F["按 55 种 CV 请求复用或生成 TTAdapter，分别对照原始双 IR"]
-    F --> G["模拟缓冲区、流水、多缓冲和融合变化"]
-    G --> H["按作用域排布，对齐并取最高结束偏移"]
-    H --> I["记录预测字节、硬件容量和超限标记"]
-    I --> U{"存在预测值不超过容量的候选"}
-    U -->|否| Q
-    U -->|是| J["验证静态等价性，仅预算内的独立代表进入可选性能评分"]
-    J --> K["继续限制 NPUIR 的 UB 回退，送编预算内候选"]
-    K --> L["编译成功的候选交给 do_bench"]
-    L -->|首轮无有效计时且有后备项| O["只尝试本组预算内的性能后备项"]
-    O --> N
-    L -->|首轮有结果或无后备项| N{"本组有有效计时"}
-    N -->|是| M["缓存本组实测最优项，按胜出配置正式执行"]
-    N -->|否| Q{"还有未尝试的 tiling"}
+    A["正常执行 Autotune"] --> B{"全部 UB 溢出？"}
+    B -->|否| C["沿用结果或报错"]
+    B -->|是| D["按 tiling 分组<br/>复用失败 IR"]
+    D --> P["按超限量取下一组"]
+    P --> T{"试探成功？"}
+    T -->|是| M["缓存并执行优胜项"]
+    T -->|失败或跳过| S["静态剪枝<br/>生成扩展配置<br/>6,270 → 2,052"]
+    S --> E["建模前动态剪枝<br/>按 IR 和试探结果筛选"]
+    X["后续规则插入点<br/>例如合并无效的<br/>outer 开关组合"] -.-> E
+    E --> F["按需补 TTAdapter<br/>复用规划前 HIVM"]
+    F --> G["预测 UB 峰值"]
+    G --> U["建模后动态剪枝<br/>按容量和策略筛选"]
+    U --> J["合并等价请求<br/>按策略选择代表"]
+    J --> K["限制 NPUIR 回退<br/>分批试编译和测速"]
+    K --> N{"有有效计时？"}
+    N -->|是| M
+    N -->|否| Q{"还有下一组？"}
     Q -->|是| P
-    Q -->|否| R["报告没有可用配置"]
+    Q -->|否| R["报告无可用配置"]
+    classDef fixed fill:#dcfce7,stroke:#15803d,color:#14532d,stroke-width:2px
+    classDef adaptive fill:#e0f2fe,stroke:#0369a1,color:#0c4a6e,stroke-width:2px
+    classDef future fill:#f8fafc,stroke:#475569,color:#334155,stroke-dasharray:5 4
+    class S fixed
+    class E,U adaptive
+    class X future
 ```
 
-- 仅 A5 的 `autotune` 和 `max_autotune` 启用这条路径。单配置直跑、多配置批量编译和失败缓存均按真实失败原因判定。普通编译错误和无有效计时不触发扩增。
-- 原始池沿用已有的 `early_config_prune` 和 `perf_model`。仅在该池全员确认溢出后逐组扩增。原先显式设置的三类编译参数不限制扩增档位。首轮和性能后备项均无有效计时才尝试下一组，全部耗尽后报告失败，不递归扩增。
-- 默认策略为 `{"enable_ub": True, "enable_perf": True, "top_k": 1.0}`。UB 先筛选，性能候选比例只作用于通过 UB 筛选的集合。显式关闭 UB 时跳过该筛选及两轮试编译的 tuning mode。两种模型的开关独立于触发判定。关闭 UB 后，原生回退可能掩盖原始溢出。若仍满足触发条件，`costmodel=False` 跳过两种预测。
-- A5 以编译器报告的有效容量为准。历史样本 `requires 3167232 bits while 2031616 bits available` 对应需求量 395,904 B、容量 253,952 B。两者相差 141,952 B。失败需求和成功分配峰值分列。
+- **静态剪枝在生成器中完成。** [cv_variants 和 backend_variants](ub/adapter.py#L18) 固定 DynamicCV 的 GM 槽数、合并自动多缓冲的 stages 2 和 3。
+- **建模前动态剪枝可以节省建模成本。** [RescueSpace](ub/pruning.py#L35) 先检查原始失败信息，[predict](ub/adapter.py#L421) 在枚举时应用限制。图中两步可在同一次枚举完成。后续能排除整个 CV 布局的规则应放在补编该布局的 TTAdapter 之前。
+- **建模后动态剪枝可以减少试编译。** [容量判断和 screen](../backend/runtime/ub_rescue.py#L317) 使用候选的预测结果，随后[合并等价编译输入](../backend/runtime/ub_rescue.py#L351)。此时该候选已经完成预测。
+- 仅 A5 的 `autotune` 和 `max_autotune` 使用这条救援路径。默认策略可提前试探并跳过整组枚举。显式短名单、自定义钩子等路径可保留完整枚举。详见[配置选择](A5_RESCUE_SELECTION.md)与 [VF 融合建模](A5_VF_UB_MODEL.md)。
+- 原始池仍执行用户的 `early_config_prune` 和 `perf_model`。扩展配置用 `do_bench` 测速，同组没有有效计时才换下一组，不递归扩展。显式关闭 UB 模型时跳过容量筛选和两轮试编译的 tuning mode，原生回退可能掩盖原始溢出。若仍满足触发条件，`costmodel=False` 跳过两种预测。
 
 ### 1.1 与 NPUIR 回退机制的边界
 
@@ -42,7 +50,7 @@ flowchart TD
 |---|---|---|
 | 原始池试编译 | A5 的 bishengir-compile 支持时下发 `--enable-tuning-mode=true`，让原始 UB 溢出返回调优器 | 采集规划前 IR、可用的 VF 前快照和首次 UB 报错。单条、串行、多线程均以实际进入测试的原始配置为准。与常规编译隔离缓存 |
 | 判定是否扩增 | 不再逐条关闭特性重试 | 只有全部记录都有明确的 UB 溢出字节诊断才扩增。混入普通错误、已有成功或仅测速失败均不触发 |
-| 扩增建模 | 最多补至 TTAdapter，不调用候选 NPUIR | 记录全部预测。开启 UB 时，预测超限、容量冲突及未知均不送编。预算内为空就切换下一 tiling |
+| 扩增建模 | 最多补至 TTAdapter，不调用候选 NPUIR | 记录实际枚举项的预测。按容量、策略例外和已知失败筛选。没有候选就切换下一 tiling |
 | 预算内候选试编译和测速 | 继续下发 `--enable-tuning-mode=true`，限制原生 UB 回退，不重复采集规划前 IR | 编译失败直接淘汰，不能换档后参加 do_bench。该组无有效计时时尝试下一 tiling，不递归扩增 |
 | 最优配置执行及后续缓存命中 | 退出调优模式，按胜出配置执行。正常 JIT 缓存未命中时可能重新编译 | 不携带试编译标记。首轮只剩一个原始配置时，其首次直接执行也承担原始试编译 |
 
@@ -54,7 +62,7 @@ TA 的 autotune 和 max_autotune 共用 AutoTilingTuner。未发现名为 fine_t
 
 ## 2. 调度结构与请求复用
 
-**组合规则为每组原始 tiling 直接乘以下三类默认档位。** 不按原先的编译参数锁定、保留、排序、挑选或缩小档位，不按算子类型选取子集。相同 tiling 取各原始失败记录中最小的超限字节数排序，同值保持首次出现顺序。只对当前组建模和测速，首个有有效计时的组结束后不再扩增其他组，不保证跨 tiling 全局最快。输入、tiling、grid 和非本次搜索维度的调用语义保持一致。相同 tiling 仅因原三类选项不同而重复时共用同一个候选集合。
+同一 tiling 的原始失败记录共用一组扩展配置。各组按最小超限字节数升序尝试。输入、tiling、grid 和搜索范围之外的调用语义保持一致。首个获得有效计时的组结束搜索。
 
 ### 2.1 MultiBuffer 多缓冲
 
@@ -63,7 +71,7 @@ TA 的 autotune 和 max_autotune 共用 AutoTilingTuner。未发现名为 fine_t
 | `num_stages` 与 `multibuffer` | (1, False)、(2, True)、(3, True) | 3 个自动请求。2、3 均为打开自动多缓冲，不能推断实际副本数为 2、3 |
 | `multibuffer_mode` | gm、l1、l0c、ub 四层各 1 / 2 | 16 个显式请求。四层全部填写，multibuffer=True，num_stages=None |
 
-自动和显式为互斥的两种接口形式，合计 19 档。旧版 limit 参数不单独展开。GM workspace 由编译器联动，GM、L1、L0C 的字节不能直接累加到 UB。
+完整枚举将自动和显式两条分支相加，共 19 档。通用静态剪枝把自动 2、3 合并为 2，剩 18 档。GM workspace 由编译器联动，GM、L1、L0C 的字节不能直接累加到 UB。
 
 ### 2.2 CV Pipeline 流水
 
@@ -72,32 +80,42 @@ TA 的 autotune 和 max_autotune 共用 AutoTilingTuner。未发现名为 fine_t
 | `enable_dynamic_cv_pipeline` | False / True | TA，关闭时只有一种无槽位请求 |
 | `buf_slot_num_of_veccore` | 1 / 2 / 3 | TA 核内 |
 | `buf_slot_num_of_crosscore` | 1 / 2 / 3 | TA 跨核 |
-| `buf_slot_num_of_gm` | 1 / 2 / 3 | TA GM 加载 |
+| `buf_slot_num_of_gm` | 1 / 2 / 3 | 通用枚举只保留 1，当前 GM 加载标记不按此值决定份数 |
 | `enable_outer_main_loop` | False / True | TA 外层循环 |
 | `enable_preload` | False / True | NPUIR 预取，两个流水分支均组合 |
 
-TA 侧关闭 1 档，开启 3×3×3×2=54 档，合计 55 种结构。乘以预取后为 110 档。mixed、同步、balance、workspace 遵循 TA 与后端联动，不将未下发的 tile_mix 作为搜索维度。若 TA 回退，记录真实路径。不依据旧参数或 GM 请求值预删任何组合，候选数与实际生效的不同 IR 数分别统计。
+完整枚举有 1 + 3 × 3 × 3 × 2 = 55 种 CV 请求。固定 GM 槽数后有 1 + 3 × 3 × 1 × 2 = 19 种。预取独立组合。前端可能回退，实际激活状态单独记录。
 
 ### 2.3 VF Fusion 融合
 
 | 参数 | 默认档位 | 说明 |
 |---|---|---|
 | `vf_fusion_mode` | max-parallel、ub-aware-op、all-op | 3 个明确请求。缺省不重复计入 |
-| `vf_merge_level` | 沿用 TA 编译路径的有效值 | 历史公开接口 0/1 均被下发成 1，故不乘以 2。切换 fusion mode 与切换 merge level 独立记录 |
+| `vf_merge_level` | 沿用 TA 编译路径的有效值 | 当前扩展生成器不枚举此项。分别记录融合模式、有效合并级别与 VF 操作数替换 |
 
 ### 2.4 候选总数与示例
 
-一组 tiling 产生 **19 × 110 × 3 = 6,270** 个逻辑请求。实际尝试 N 组 tiling 才会产生 6,270N 个请求。请求数不等于实际编译次数。既不按历史误差调权，也不预选某些“优先档”。同一 TA 结构下 19×2×3=114 个后端请求共用结构分析。
+| 枚举范围 | CV × 多缓冲 × 预取 × VF | 每个 tiling |
+|---|---|---:|
+| 合法全集 | 55 × 19 × 2 × 3 | 6,270 |
+| 通用静态剪枝 | 19 × 18 × 2 × 3 | 2,052 |
+| 满足独立 VV 条件 | 1 × 4 × 2 × 3 | 24 |
+| MIX 两次实际提交的静态流水试探均失败后的后备范围 | 2 × 3 × 2 × 3 | 36 |
 
-以固定 tiling 为例，直接枚举当前生成器并分别按两个模型的输入分组，得到下表。模型复用保留每个请求的记录。对于可证明静态等价的独立向量核，评分和试编译只执行代表项，其他项记录 `shared_with`。
+后两行是不同的条件分支，不能连续相减。固定显式 L1 和 L0C 后的 684 项是[实验方案](A5_STATIC_PRUNING.md)，不计入通用静态剪枝。枚举量、模型调用量与实际试编译次数分别统计。
+
+<details>
+<summary>完整枚举时的模型输入分组示例</summary>
+
+固定其他选项，只按下列参数统计输入组合。同组仍可能有不同的 IR、峰值和二进制。实际共享试编译还要检查基线与有效编译输入。
 
 | 统计对象 | 数量 | 计算依据 |
 |---|---:|---|
-| 扩增配置 | 6,270 | 19 种多缓冲请求 × 110 种流水及预取请求 × 3 档 VF |
-| UB 模型输入 | 最多 660 | 55 种 TA 结构 × 2 种 UB 份数 × 2 档预取 × 3 档 VF。自动 2/3 按同一份数处理，显式 GM、L1、L0C 不单独计入 UB |
-| TTIR 评分参数串 | 140 | 流水关闭 1 种加三种槽数的 27 种组合，乘以自动 3 种和显式 GM 2 种。固定其他选项，外层循环、预取和 VF 未单独编码 |
+| UB 模型的参数组合 | 最多 660 | 55 种 TA 结构 × 2 种 UB 份数 × 2 档预取 × 3 档 VF。自动 2/3 按同一份数处理。 |
+| TTIR 评分参数串 | 140 | 流水关闭 1 种加三种槽数的 27 种组合，乘以自动 3 种和显式 GM 2 种。固定其他选项，外层循环、预取和 VF 未单独编码。 |
 
-上述数量不代表真实有效档位数、不同预测值数量或编译成功数。即使不同配置给出相同估计，也可能生成不同的二进制。
+</details>
+
 
 | 算子名 | tiling 参数配置 | multibuffer 配置 | cv_pipeline 配置 | VF 融合配置 |
 |---|---|---|---|---|
@@ -111,7 +129,7 @@ TA 侧关闭 1 档，开启 3×3×3×2=54 档，合计 55 种结构。乘以预�
 
 原始 A5 寻优启用 UB 时，[采集模块](../backend/ub_capture.py) 通过后端已有的帮助信息检查打印选项。在同次编译中临时打印 PlanMemory 输入及可用的 VF 融合前模块，按模块、UB 分配、对应溢出诊断及重试迹象筛选。优先关联同一输出流中紧接溢出证据的本地快照。若明确指向本地规划失败但缺少 UB 正文，满足诊断约束时可用配套工具单独重放原始失败的规划 Pass。编译器拒绝提供足够证据时保留未知。成功请求不将快照写入寻优结果。打印和关闭编译器内部并行可能增加原始候选开销，需在 A5 冷缓存对照测量。
 
-[规划前解析](ub/preplan.py) 读取设备规格、显式 UB 分配、对齐、视图、循环携带关系、搬运和多缓冲标记。每个函数单独规划。对可解析的混合核，按流水开关、核内槽、跨核槽、GM 槽和外循环组成 55 个请求键，关闭流水时忽略槽和外循环。原始记录已提供的结构直接复用。缺失的每个请求仅生成一次 TTAdapter，复用给 114 个后端组合，转换失败同样缓存。单个标准混合核基线通常额外生成 54 份。独立向量核仅在满足静态布局核验条件时按需补转。UB 关闭或缺少可用双 IR 时跳过补转。若前端回退，需核对请求属性与实际静态结构。模型可另行重放 VF 相关的部分后端 Pass，无需逐候选执行到 PlanMemory。
+[规划前解析](ub/preplan.py) 读取设备规格、显式 UB 分配、对齐、视图、循环携带关系、搬运和多缓冲标记。每个函数单独规划。通用静态剪枝后最多 19 个 CV 请求，每个请求下有 108 个后端组合。完整枚举对应 55 个 CV 请求和每个请求 114 个后端组合。同一 tiling 中优先复用匹配的原始输入，缺失的布局按需生成一次 TTAdapter，转换失败同样缓存。若前端回退，需核对请求属性与实际静态结构。模型可另行重放 VF 相关的部分后端 Pass，无需逐候选执行到 PlanMemory。
 
 ### 3.2 三类特性如何共同改变缓冲区
 
@@ -120,7 +138,7 @@ TA 侧关闭 1 档，开启 3×3×3×2=54 档，合计 55 种结构。乘以预�
 | 特性 | 从哪里识别 | 如何估算 | 不能直接推断的情况 |
 |---|---|---|---|
 | MultiBuffer | 规划前 HIVM 的显式副本、搬运方向、循环及受保护对象 | 按对象确定份数。自动 2、3 档在当前模型中都按开启处理。显式模式取 UB 层份数。已展开的流水槽避免再次加倍 | 非搬运对象的复制来源不明，或者标记与原始份数冲突。GM、L1、L0C 的容量不直接计入 UB |
-| CV Pipeline | TTAdapter 的选择链、紧耦合对象和循环结构，结合规划前的分核几何 | 按核内槽组、跨核耦合标记和对象形状匹配，重建槽位与存活区间。GM 槽、outer 通过生成的结构间接影响 UB | 请求的槽数可能与实际物化数不同。无法唯一匹配新增对象、跨核交换或函数时保留未知 |
+| CV Pipeline | TTAdapter 的选择链、紧耦合对象和循环结构，结合规划前的分核几何 | 按核内槽组、跨核耦合标记和对象形状匹配，重建槽位与存活区间。outer 可改变循环结构，实际 GM 加载份数以生成的标记为准 | 请求的槽数可能与实际物化数不同。无法唯一匹配新增对象、跨核交换或函数时保留未知 |
 | 预取及多缓冲联动 | 非动态流水路径上可预取的 DMA load、既有多缓冲标记 | 在模型支持的同一目标上取复制与预取所需份数的较大值。动态流水已实现的副本单独处理 | 不能假定每个 load 都预取，也不能对所有对象统一翻倍 |
 | VF Fusion | 同布局 VF 前快照、规划前 VF 调用、读写及外部消费者 | 同档沿用基线。切换档位可重放融合与向量化，识别私有中间量、宽窄写回和临时量，再按生命周期重新排布。跨结构有临时空间依据时可给出 `alternate_cv_vf_estimate` | all-op 可能绕过早期融合。缺少可用映射时保留基础预测或未知。没有全局最省 UB 的固定档位 |
 
@@ -140,24 +158,24 @@ TA 侧关闭 1 档，开启 3×3×3×2=54 档，合计 55 种结构。乘以预�
 ```text
 作用域峰值 = max(每个模拟物理副本的起始偏移 + 对齐后大小)
 候选预测峰值 = max(各作用域峰值)
-默认放行条件 = 预测与容量均已知，且预测峰值 ≤ 可用容量
+基础放行条件 = 预测与容量均已知，且预测峰值 ≤ 可用容量
 ```
 
-混合核取峰值较大的作用域，不能累加各核的独立地址空间。后端有多条 `Allocated UB size` 时，TA 同样记录最大值。超限项与未知项都不进入默认评分、正式试编译或性能后备集合。两者分开计数，未知不算溢出命中。模型仍可能低估，预算内项在实际编译时也可能失败。20% 为误差评价目标，不放宽硬件容量，也不作为修正系数。
+混合核取峰值较大的作用域，不能累加各核的独立地址空间。后端有多条 `Allocated UB size` 时，TA 同样记录最大值。[运行时策略](A5_RESCUE_SELECTION.md) 可以覆盖基础判断。超限项与未知项分开计数，未知不算溢出命中。模型仍可能低估，预算内项在实际编译时也可能失败。20% 为误差评价目标，不放宽硬件容量，也不作为修正系数。
 
 ### 3.4 性能评分与观察方式
 
-对存在合格候选且开启性能评分的 tiling，单独生成一次用于评分的 TTIR，按 [性能模型参数](../backend/runtime/costmodel_runtime.py) 复用相同输入的分数。当前 TTIR 评分没有单独编码 VF 档位、预取、外层主循环或显式 UB 份数。不同的编译请求可能获得相同分数。缺分记为未知，保留测速资格。
+默认按需试探路径跳过 TTIR 评分。对走评分路径且有合格候选的 tiling，单独生成一次用于评分的 TTIR，按 [性能模型参数](../backend/runtime/costmodel_runtime.py) 复用相同输入的分数。当前 TTIR 评分没有单独编码 VF 档位、预取、外层主循环或显式 UB 份数。分数相同时，优先尝试向量访存与 DMA 局部周期较低的候选。缺分记为未知，保留测速资格。
 
 | 查看位置 | 观察内容 |
 |---|---|
-| `tuner.ub_rescue_stats` | 原始 tilings、实际尝试 tilings_attempted、成功组 winning_group、结构请求 cv_requests、辅助前端调用 adapter_calls、补转失败 adapter_failures、实际路径不符 adapter_route_mismatch、跨路径预测 alternate_predictions、逻辑候选数 candidates、预测超限 predicted_over、未知 unknown、预算内 predicted_within、UB 放行 ub_eligible、过滤 ub_filtered、首轮保留 retained、评分请求 score_calls、有效分数覆盖 scored、有效测速 benchmarked。expansion_seconds 包含 adapter_seconds，score_seconds 和 bench_seconds 分开统计 |
-| `tuner.ub_rescue_results[config]` | 候选和基线编号 candidate_id、baseline_id，子块绑定 subblock_binding，原因 reason，绝对预测 predicted_bytes（兼容字段 direct_bytes 同值）、容量 capacity_bytes、预测超限 predicted_over、放行 ub_eligible、预测耗时 predicted_us 和尝试标记 attempted |
+| `tuner.ub_rescue_stats` | 原始 tilings、实际尝试 tilings_attempted、成功组 winning_group、结构请求 cv_requests、辅助前端调用 adapter_calls、补转失败 adapter_failures、实际路径不符 adapter_route_mismatch、跨路径预测 alternate_predictions、逻辑候选数 candidates、预测超限 predicted_over、未知 unknown、预算内 predicted_within、UB 放行 ub_eligible、过滤 ub_filtered、独立项 unique_trials、合并 shared_trials、首轮 retained、后备 deferred、评分请求 score_calls、有效分数覆盖 scored、有效测速 benchmarked。expansion_seconds 包含 adapter_seconds，score_seconds 和 bench_seconds 分开统计 |
+| `tuner.ub_rescue_results[config]` | 候选和基线编号 candidate_id、baseline_id，子块绑定 subblock_binding，原因 reason，绝对预测 predicted_bytes（兼容字段 direct_bytes 同值）、容量 capacity_bytes、预测超限 predicted_over、放行 ub_eligible、预测耗时 predicted_us、局部周期 tile_cycles 和尝试标记 attempted |
 | `tuner.configs_timings` 与 `best_config` | 成功测速的实测结果与最终选中配置 |
 
 `reason` 和 `vf_status` 说明预测依据。`prediction_seconds` 包含按需补转的 `adapter_seconds`、VF 处理的 `vf_seconds` 和其余 `ub_seconds`。`model_total_seconds` 另含 TTIR 准备和评分。`vendor_seconds` 单列实际后端调用，未调用时为空。共享计算计在首次执行的候选上。原始试编译另看 `tuner.ub_original_costs`。离线为核对真值逐项运行到 PlanMemory 的耗时不计入建模。
 
-默认每批最多 64 项，保持枚举顺序。调低比例时可用 `prune_configs_by={"costmodel": {"top_k": 0.5}}`。浮点数表示有效评分候选比例，整数表示数量。相同模型输入的候选成组保留，缺分候选也进入首轮。完成首轮所有批次仍无有效测速时才尝试同组剩余的 UB 合格项。`1.0` 保留全部，整数 `1` 的目标是一项，等价组可能使实际数量更多。
+在评分路径未指定比例时，从不同调度中选择最多 64 个有分数的代表，另保留缺分项。试编译每批最多 64 项。指定固定比例时可用 `prune_configs_by={"costmodel": {"top_k": 0.5}}`。浮点数表示有效评分候选比例，整数表示数量。相同模型输入的候选成组保留，缺分候选也进入首轮。完成首轮所有批次仍无有效测速时才尝试同组剩余的 UB 合格项。`1.0` 保留全部，整数 `1` 的目标是一项，等价组可能使实际数量更多。
 
 ## 4. VF 运行时预测与离线验证
 
@@ -224,7 +242,7 @@ python -m third_party.ascend.costmodel.ub.vf_partition \
 2. 先冻结预测，再用独立编译缓存对同一 tiling 的候选取真值，包括预测超限的候选。保存请求、最终下发值、是否回退、模型各项、UB 需求量和容量。不得用目标候选的真实编译结果修正其预测。
 3. 对正值真值 U，逐条计算 `abs(P-U)/U`。成功峰值与失败需求量分开报覆盖率、20% 达标率、最大误差和 P95。未知、无真值与基线自身不进入精度命中数。
 4. 按算子、tiling 和每一档报告溢出召回率、误判数、漏判数、模拟剪枝是否会丢失最后一个可行配置、全量有解组的救援成功率。成功候选还要校验数值正确性。
-5. 每组完整建模 6,270 个逻辑请求，运行时默认仅尝试预算内候选。精度调试可预先固定每个 tiling 不超过 100 个代表组合，含超限和未知项，独立编译时不能按预测值挑样。分别记录前端生成次数、后端调用数、有效测速数和墙钟，不能将评分复用当作后端编译节省。
+5. 全枚举审计每组 6,270 项，通用静态剪枝审计每组 2,052 项。注明所用范围。精度调试可预先固定每个 tiling 不超过 100 个代表组合，含超限和未知项，独立编译时不能按预测值挑样。分别记录前端生成次数、后端调用数、有效测速数和墙钟，不能将评分复用当作后端编译节省。
 
 代码导航见 [TA 寻优](../backend/runtime/autotuner.py)、[编译器](../backend/compiler.py)、[UB 诊断](../backend/ub_recovery.py) 和 [TTAdapter 模型](ub/adapter.py)。
 

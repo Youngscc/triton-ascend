@@ -31,18 +31,19 @@ The tuner tries tilings in order of smallest observed excess over capacity.
 It stops at the first tiling with valid measurements. Required bytes order the
 tilings. The model estimates each candidate's absolute peak from the IR pair.
 
-| `prune_configs_by["costmodel"]` | UB filtering | TTIR scores | Default candidate ratio |
+| `prune_configs_by["costmodel"]` | UB filtering | TTIR scores | First batch policy |
 |---|---|---|---|
-| omitted, `True` or `{}` | yes | yes | 100% |
+| omitted, `True` or `{}` | yes | yes | up to 64 scored representatives plus unscored trials |
 | `{"enable_perf": False}` | yes | no | 100% |
 | `{"enable_ub": False}` | no | yes | 100% |
 | `False` | no | no | 100% |
 
 With UB filtering enabled, only known peaks at or below capacity advance
 to TTIR scoring and trial compilation. Unknown and over-budget candidates
-remain visible in `ub_rescue_results`. The default `top_k=1.0` keeps all
-UB-eligible representatives in enumeration order. Verified static vector aliases
-record `shared_with` instead of running another trial. Check `ub_rescue_stats` for
+remain visible in `ub_rescue_results`. The [default selection policy](A5_RESCUE_SELECTION.md)
+groups schedules by estimated time, tile cycles, CV layout, UB depth, preload and VF mode.
+Explicit `top_k=1.0` keeps all distinct eligible trials in enumeration order.
+Equivalent requests record `shared_with` and reuse a trial. Check `ub_rescue_stats` for
 counts and `ub_rescue_results` for predictions keyed by Config.
 
 For ranking experiments use `prune_configs_by={"costmodel": {"top_k": 0.5}}`.
@@ -50,7 +51,7 @@ A fraction selects a share of scored candidates. An integer selects a count.
 Unscored candidates and ties within an equivalent input group remain eligible.
 Only if the entire first selection produces no usable measurements does
 the tuner try the remaining UB-eligible groups. Each tiling shares one performance TTIR.
-Only the options supported by the native timing model distinguish scores.
+Projected DMA overlap and VF traffic break ties in native TTIR estimates.
 The A5 profile defaults to `ascend_davidv100.json` and accepts a `hardware_config` override.
 
 The [A5 VF model](A5_VF_UB_MODEL.md) can replay fusion and vectorization

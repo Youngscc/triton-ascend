@@ -113,6 +113,10 @@ def test_writable_tensor_reuse_requires_same_slice_and_no_later_reader():
         return vf.vf_outline._writable_input(body, ["%input", "%dst"], lines, 1, "tensor<8xf32>")
 
     assert safe(fn, [init, "call"])
+    reduced = fn.replace("%r = vector.transfer_write", "%sum = vector.multi_reduction <add>, %v, %zero [0]\n"
+                         "    %r = vector.transfer_write")
+    assert safe(reduced, [init, "call"])
+    assert not safe(reduced.replace("%sum =", "} {reductionLoop}\n    %sum ="), [init, "call"])
     assert not safe(fn.replace("%d[%c0]", "%d[%c1]"), [init, "call"])
     assert not safe(fn, [init, "call", "stale.read %input"])
     assert not safe(fn, [init.replace("writable", ""), "call"])
@@ -221,10 +225,10 @@ def test_outline_pass_selection_and_cache(monkeypatch):
     outline = vf.vf_outline
     suffix = "hfusion-auto-vectorize-v2,outline-vector-function"
     manager = "builtin.module(prefix,vf-fusion{}," + suffix + ")"
-    assert outline._suffix(manager) == suffix
+    assert outline._split_pipeline(manager) == ("vf-fusion{}", suffix)
     for rejected in ("hivm-plan-memory", "one-shot-bufferize", "vf-fusion{}"):
         with pytest.raises(vf.UnsupportedModelError):
-            outline._suffix(manager[:-1] + "," + rejected + ")")
+            outline._split_pipeline(manager[:-1] + "," + rejected + ")")
     dummy = SimpleNamespace(before="", optimizer="", scope=SimpleNamespace(name="v"), repeat=2, outlines={}, digests={})
     calls = []
     monkeypatch.setattr(outline, "stable", lambda *args: calls.append(args[1]) or Counter())
@@ -421,3 +425,26 @@ def test_pair_pressure_requires_distinct_coupled_and_loop_inputs():
     selected = fn.replace("%a = linalg.mul", branch).replace("ins(%x", "ins(%branch")
     assert mixed.pair_pressure(selected, VECTOR) == 2048
     assert mixed.pair_pressure(selected.replace("yield %x", "yield %other", 1), VECTOR) is None
+
+
+def test_merged_call_can_lose_the_baseline_dma_alias(monkeypatch):
+    scope, entries, lines = graph()
+    scope.access["%b"].protected = True
+    scope.vf_calls = {0, 1}
+    scope.paired_dma = [("%in", "%out")]
+    scope.entries, scope.narrowing = entries, []
+    scope.project = lambda *_: (entries, set())
+    old = vf.vf_outline.Edges([(((4, 8), 32, True), ), ()])
+    new = vf.vf_outline.Edges([()])
+    new.call_peak = 256
+    probe = object.__new__(vf.PartitionPreview)
+    probe.base = SimpleNamespace(key=(), vector_only=True)
+    probe.scope, probe.lines, probe.mixed, probe.before = scope, lines, False, ""
+    probe._outline = lambda mode: old if mode == "max-parallel" else new
+    monkeypatch.setattr(mixed, "_peak", lambda *_: 128)
+    assert probe._outline_preview((), "all-op", 128).projected_bytes == 256
+    new.call_peak = 64
+    assert probe._outline_preview((), "ub-aware-op", 128).projected_bytes == 128
+    scope.paired_dma = []
+    new.call_peak = 256
+    assert probe._outline_preview((), "all-op", 128).projected_bytes == 128

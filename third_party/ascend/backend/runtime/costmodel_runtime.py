@@ -340,6 +340,11 @@ def _materialize_costmodel_input(fn, config, named_args, runtime_kwargs, *, adap
         text = stages["ttadapter"](module, metadata)
         if not isinstance(text, str) or not text.strip():
             raise ValueError("missing supplemental TTAdapter")
+        if ttir_cache is not None:
+            # DynamicCV may disable VF operand substitution while remaining active.
+            ttir_cache["cv_backend_key"] = tuple(metadata.get(k) for k in (
+                "disable_vf_operand_substitution", "enable_mixed_cv", "disable_auto_inject_block_sync",
+                "set_workspace_multibuffer"))
         return text, metadata.get("enable_dynamic_cv_pipeline")
     ttir = str(module)
 
@@ -376,6 +381,7 @@ def score_rescue_configs(fn, base, named_args, launch, candidates, policy, summa
     try:
         item = _materialize_costmodel_input(fn, base, named_args, launch)
         profile = resolve_autotune_hardware_config(item["arch"], policy.get("hardware_config", ""))
+        hardware = json.loads(Path(profile).read_bytes())
     except Exception as error:
         _warn_costmodel(f"TTIR timing unavailable for {base}: {error}")
         return {}, {}
@@ -387,7 +393,19 @@ def score_rescue_configs(fn, base, named_args, launch, candidates, policy, summa
         started = time.perf_counter()
         options = {**item["options"], **config.kwargs, "num_stages": config.num_stages}
         params = costmodel_compile_params(SimpleNamespace(**options))
-        keys[config] = (base, params)
+        work = costs[config].get("work") if costs is not None else None
+        try:
+            cycles = work.cycles(hardware) if work and hardware else None
+        except (KeyError, ZeroDivisionError):
+            # Custom TTIR profiles need not describe tile-level bandwidth.
+            hardware, cycles = None, None
+        if cycles is not None:
+            costs[config]["tile_cycles"] = cycles
+            costs[config]["vf_calls"] = work.calls
+            costs[config]["vf_edge_delta_bytes"] = sum(size * n for size, n in work.edge_delta)
+            keys[config] = (base, params, cycles)
+        else:
+            keys[config] = (base, params)
         if params not in cache:
             summary["score_calls"] += 1
             _, latency = costmodel_bench(dict(item, config=config, hardware_config=profile, compile_params=params))

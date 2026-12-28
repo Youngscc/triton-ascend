@@ -43,8 +43,10 @@ def replay_pass(before, mode, optimizer):
     tool = Path(optimizer).resolve(strict=True)
     if not tool.is_file() or tool.name not in ("bishengir-opt", "bishengir-opt.exe"):
         raise ValueError("expected a local bishengir-opt executable")
-    run = subprocess.run([str(tool), "--vf-fusion=fusion-mode=" + mode], input=before, text=True, capture_output=True,
-                         timeout=30, check=True)
+    _, fusion, _ = vf_outline.fusion_pipeline(before, mode, tool)
+    pipeline = "--pass-pipeline=builtin.module(" + fusion + ")"
+    run = subprocess.run([str(tool), pipeline, "--mlir-disable-threading"], input=before, text=True,
+                         capture_output=True, timeout=30, check=True)
     if not run.stdout.strip():
         raise UnsupportedModelError("empty_vf_partition")
     return run.stdout
@@ -223,6 +225,18 @@ class PartitionPreview:
         updated = vf_outline.restore_narrow_output(self.scope, updated, groups, old, new)
         graph, changed = vf_outline.project(updated, groups, old, new, self.scope.alignment,
                                             vf_outline.materialized(self.scope, updated))
+        # A split changes load order. A single fused call can also lose the
+        # old DMA alias when the input is read again by a reduction.
+        split = new.call_count > old.call_count and bool(new - old)
+        merged = new.call_count == 1 < old.call_count and changed and bool(self.scope.paired_dma)
+        if (self.base.vector_only and new.call_peak and (split or merged)
+                and all(e.fixed_count == 1 for e in entries)):
+            reserve = sum((e.size_bytes + self.scope.alignment - 1) // self.scope.alignment * self.scope.alignment
+                          for e in entries if not self.scope.access[e.entry_id].uses & self.scope.vf_calls)
+            if split:
+                return Preview(reference, new.call_peak + reserve, "vf_split_preview", changed)
+            peak = max(vf_mixed._peak(self.base, self.scope, graph), new.call_peak + reserve)
+            return Preview(reference, peak, "vf_merged_preview", changed)
         if graph == entries:
             # A missing correspondence cannot justify reclaiming storage.
             # Keep the reference model for these private contractions.
@@ -251,6 +265,26 @@ class PartitionPreview:
         if self.modules[mode] is None:
             raise UnsupportedModelError("unstable_vf_replay")
         return self.modules[mode]
+
+    def timing(self, mode, work):
+        """Use only comparable outlines or partitions already replayed for UB."""
+        if work is None:
+            return None
+        old, new = (self.outlines.get(m) for m in (MODES[0], mode))
+        if not (isinstance(old, vf_outline.Edges) and isinstance(new, vf_outline.Edges)):
+            if not all(self.modules.get(m) for m in (MODES[0], mode)):
+                return work
+            try:
+                old, new = (vf_outline.Edges(vf_outline.signature(self.modules[m], self.scope.name))
+                            for m in (MODES[0], mode))
+            except UnsupportedModelError:
+                return work
+        # all-op can bypass outlining. Absence of calls is not a free kernel.
+        if not old.call_count or not new.call_count:
+            return work
+        delta = tuple(((count * bits + 7) // 8, new[count, bits] - old[count, bits])
+                      for count, bits in sorted(old.keys() | new.keys()) if new[count, bits] != old[count, bits])
+        return replace(work, calls=max(1, work.calls + new.call_count - old.call_count), edge_delta=delta)
 
     def _partition(self, mode):
         if mode not in self.partitions:
@@ -372,8 +406,11 @@ class RescuePartitions:
         elif estimates:
             model, estimate = estimates[0]
             status = estimate.reason
+            partition = self.partitions[model.index]
+            reference = model.forecast(_key({**values, VF: MODES[0]}), False)
+            work = partition.timing(key[3], reference.work) if reference.work else None
             prediction = replace(prediction, peak=estimate.projected_bytes, source=model.index, reason=status,
-                                 binding=model.binding)
+                                 binding=model.binding, work=work, vector_only=model.vector_only)
         result = replace(prediction, vf_status=status, vf_seconds=time.perf_counter() - started)
         self.cache[key] = result
         return result

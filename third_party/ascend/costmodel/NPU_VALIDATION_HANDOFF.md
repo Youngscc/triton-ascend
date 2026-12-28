@@ -119,7 +119,7 @@ python -m third_party.ascend.costmodel.npu_compare compare "$run/manifest.json" 
 
 ### 在算子内验证 TA 联合调优
 
-按 [A5 集成说明](README.md#a5-autotune-and-max_autotune) 使用原始算子，选择所有初始配置都能确认 UB 溢出的输入。固定输入、tiling、早期剪枝和硬件，保留正确性检查。默认组无需指定策略，扩增后两种模型都运行，候选比例 100%。可选对照组只修改性能模型的 `top_k`。分别使用空缓存记录墙钟时间。
+按 [A5 集成说明](README.md#a5-autotune-and-max_autotune) 使用原始算子，选择所有初始配置都能确认 UB 溢出的输入。固定输入、tiling、早期剪枝和硬件，保留正确性检查。默认组无需指定策略，扩增后两种模型都运行，按调度分组保留首轮代表。对照组指定 `top_k=1.0` 尝试所有独立合格项。分别使用空缓存记录墙钟时间。
 
 从 `ub_rescue_results` 读取配置、预测与容量，从 `configs_timings` 和 `best_config` 读取成功测速与最终选择。单独收集编译器成功分配峰值、失败需求量和实际下发参数，按配置配对。分开统计预测超限、实际溢出、有效性能分数、后端调用、实际测速和回退。独立的离线预算模拟见上一节。
 

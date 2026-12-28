@@ -221,7 +221,8 @@ def _independent_guards(body, carried, dst):
     return True
 
 
-def _is_direct_loop_alias(lines, loops, allocations, uses, point, src, dst, *, initial=None):
+def _is_direct_loop_alias(lines, loops, allocations, uses, point, src, dst, *, initial=None,
+                          require_tail=False):
     """Check a direct SCF recurrence, independently of the VF in-place heuristic."""
     start_src, start_dst = allocations[src][0], allocations[dst][0]
     enclosing = [(a, b) for a, b in loops if start_src < a <= point < b]
@@ -269,6 +270,16 @@ def _is_direct_loop_alias(lines, loops, allocations, uses, point, src, dst, *, i
     printed_dst = dst.partition("@")[0]
     if args.count(carried) != 1 or args.count(printed_dst) != 1:
         return False
+    if require_tail:
+        # Earlier branches can yield other values. Only the final, unconditional
+        # alloc -> in-place VF -> yield may reference this accumulator.
+        if (not header[3].startswith("scf.for ") or start_dst != point - 1 or point + 2 != end
+                or not lines[end - 1].startswith("scf.yield ")
+                or any({carried, printed_dst}.intersection(SSA_TOKEN_RE.findall(line))
+                       for line in lines[body_start:start_dst])):
+            return False
+        body_start = start_dst
+        body = lines[body_start:end]
     if not _independent_guards(body, carried, printed_dst):
         return _conditional_update(body, point - body_start, start_dst - body_start, slot, carried, printed_dst,
                                    len(init))
@@ -762,11 +773,15 @@ def _function_entries(function, scope_alignment, vf_pairs, *, cv_slots=False, sp
         final_store = (not cv_slots and access[src].dma == {"store"} and not access[dst].dma and access[src].marked
                        and not access[src].protected and not access[dst].protected and not access[src].coupled
                        and not access[dst].coupled)
-        if same_alignment and not final_store and (not cv_slots or (dst, src) not in joins or copies.get(src, 1) != 1):
+        local_tail = not cv_slots and same_alignment and not final_store
+        if local_tail and (copies.get(src, 1) != 1 or any(
+                access[k].dma or access[k].coupled or access[k].protected or access[k].marked for k in (src, dst))):
             continue
-        if not _is_direct_loop_alias(lines, loops, allocations, uses, point, src, dst):
+        if cv_slots and same_alignment and ((dst, src) not in joins or copies.get(src, 1) != 1):
             continue
-        if same_alignment and not final_store:
+        if not _is_direct_loop_alias(lines, loops, allocations, uses, point, src, dst, require_tail=local_tail):
+            continue
+        if cv_slots and same_alignment:
             access[src].pipeline_alias = access[dst].pipeline_alias = src
             unique_storage.update((src, dst))
             continue

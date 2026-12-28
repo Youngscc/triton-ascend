@@ -8,21 +8,27 @@ from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from itertools import product
 
+from .pruning import RescueSpace as RescueSpace
 from .parameters import AUTO, DYNAMIC, FIELDS, LAYERS, MODE, OUTER, PRELOAD, SLOTS, STAGES, VF
 
 VF_MODES = ("max-parallel", "ub-aware-op", "all-op")
 ALIGNMENT = 32
 
 
-def cv_variants():
+def cv_variants(*, compact=False):
     yield {DYNAMIC: False}
-    for slots, outer in product(product((1, 2, 3), repeat=3), (False, True)):
+    # The active SeparateMemoryFromCompute pass never reads the LOAD count.
+    gm = (1, ) if compact else (1, 2, 3)
+    for slots, outer in product(product((1, 2, 3), (1, 2, 3), gm), (False, True)):
         yield {DYNAMIC: True, **dict(zip(SLOTS, slots)), OUTER: outer}
 
 
-def backend_variants():
-    modes = [{STAGES: stages, AUTO: stages != 1} for stages in (1, 2, 3)]
-    modes.extend({MODE: tuple(zip(LAYERS, counts)), AUTO: True} for counts in product((1, 2), repeat=len(LAYERS)))
+def backend_variants(*, compact=False, vector=False):
+    # A5 lowers both 2 and 3 to the auto-multibuffer switch.
+    stages = (1, 2) if compact else (1, 2, 3)
+    modes = [{STAGES: n, AUTO: n != 1} for n in stages]
+    counts = ((1, 1, 1, 1), (1, 1, 1, 2)) if vector else product((1, 2), repeat=len(LAYERS))
+    modes.extend({MODE: tuple(zip(LAYERS, slots)), AUTO: True} for slots in counts)
     for mode, preload, vf in product(modes, (False, True), VF_MODES):
         yield {**mode, PRELOAD: preload, VF: vf}
 
@@ -48,6 +54,7 @@ class Failure:
     target: str | None = None
     before_vf: str | None = None
     optimizer: str | None = None
+    request: dict | None = None
 
 
 @dataclass
@@ -395,7 +402,13 @@ class AdapterModel:
         return peak + reserved or None
 
 
-def predict(failures, *, lower=None, verify_vector=False):
+def _dynamic_workspace(options):
+    # Explicit GM buffering can introduce extra VFs in a DynamicCV prologue.
+    gm = dict(options.get(MODE) or ()).get("gm", 1)
+    return gm if options.get(DYNAMIC) and gm > 1 else 0
+
+
+def predict(failures, *, lower=None, verify_vector=False, space=None):
     """Lower each missing CV layout once per tiling, then share it across backend requests."""
     from .dual_ir import Baselines
     failures = tuple(failures)
@@ -404,24 +417,32 @@ def predict(failures, *, lower=None, verify_vector=False):
     if any(f.before_vf and f.optimizer for f in failures):
         from .vf_partition import RescuePartitions
         vf = RescuePartitions(failures, baselines)
-    # The static layout is first. Do not spend 54 extra frontend calls on
-    # a vector kernel with no safe candidate in the original VF mode.
-    # Switching VF alone does not create duplicate trials on unverified layouts.
+    # Keep the full enumeration available for explicit audits and custom hooks.
+    vector = space is not None and space.vector
+    layouts = cv_variants() if space is None else cv_variants(compact=True)
+    if vector:
+        layouts = ({DYNAMIC: False}, )
     static_viable = False
-    for cv in cv_variants():
+    for cv in layouts:
         equivalent = (verify_vector and static_viable and lower is not None and cv[DYNAMIC]
                       and baselines.verify_vector_revert(cv_key(cv), lower))
-        for backend in backend_variants():
+        variants = backend_variants() if space is None else backend_variants(compact=True, vector=vector)
+        for backend in variants:
             values = {**cv, **backend}
+            if space and not space.in_retry_set(values):
+                continue
             request = {**backend, DYNAMIC: False} if equivalent else values
             prediction = baselines.forecast(request)
             if vf and values[VF] != "max-parallel":
                 effective = {**request, DYNAMIC: False} if cv_key(request) in baselines.reverted else request
                 prediction = vf.resolve(effective, prediction)
+            if prediction.work and prediction.source is not None:
+                source = failures[prediction.source].options
+                if _dynamic_workspace(source) != _dynamic_workspace(request):
+                    prediction = replace(prediction, work=None)
             if equivalent:
                 prediction = replace(prediction, static_equivalent=True)
-            elif (verify_vector and not cv[DYNAMIC] and len(failures) == 1
-                  and backend[VF] == (failures[0].options.get(VF) or "max-parallel") and prediction.peak is not None
+            elif (verify_vector and not cv[DYNAMIC] and len(failures) == 1 and prediction.peak is not None
                   and failures[0].capacity and prediction.peak <= failures[0].capacity):
                 static_viable = True
             yield values, prediction

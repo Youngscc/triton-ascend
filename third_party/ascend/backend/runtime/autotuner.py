@@ -2164,10 +2164,11 @@ class AutoTilingTuner(Autotuner):
         target = triton.runtime.driver.active.get_current_target()
         self._a5_adapter_rescue = target.backend == "npu" and target.arch.startswith(("Ascend950", "Ascend910_95"))
         if self._a5_adapter_rescue:
-            policy = {"enable_ub": True, "enable_perf": True, "top_k": 1.0, **(self.costmodel_options or {})}
+            policy = {"enable_ub": True, "enable_perf": True, **(self.costmodel_options or {})}
+            policy.setdefault("top_k", None if policy["enable_ub"] and policy["enable_perf"] else 1.0)
             self.costmodel_options = policy
             key.append(("costmodel", tuple(sorted((name, repr(value)) for name, value in policy.items()))))
-            key.append(("a5_adapter_rescue", (target.arch, "ub-first-v3")))
+            key.append(("a5_adapter_rescue", (target.arch, "ub-ast-v5")))
 
         key = tuple(key)
         if key not in self.cache:
@@ -2279,6 +2280,9 @@ class AutoTilingTuner(Autotuner):
             # Single-config execution may already have cleared nargs.
             self.nargs = dict(zip(self.arg_names, args))
             start = time.time()
+            # Manual configs skip _autoparse_axis_params.
+            if self._a5_adapter_rescue and self.parser_mode is None:
+                self.parser_mode = self._resolve_kernel_type()
             timings = rescue(self, args, kwargs)
             self.bench_time = time.time() - start
             self.configs_timings = timings
@@ -3120,7 +3124,8 @@ def autotune(configs, key, prune_configs_by=None, reset_to_zero=None, restore_va
     :param prune_configs_by: a dict of functions that are used to prune configs, fields:
         'perf_model': performance model used to predicate running time with different configs, returns running time
         'costmodel': Ascend policy with independent enable_ub and enable_perf switches.
-            Both models default to on for A5 rescue. Float top_k=1.0 keeps every UB-eligible candidate.
+            A5 rescue defaults to one representative per schedule, up to 64 scored trials.
+            Float top_k=1.0 tries all distinct UB-eligible candidates.
             Automatic UB rescue follows confirmed overflow of the original pool.
         'top_k': number of configs to bench
         'early_config_prune'(optional): a function used to do early prune (eg, num_stages). It takes configs:List[Config] as its input, and returns pruned configs.
