@@ -2,11 +2,11 @@
 
 Ascend 950PR · 运行时设计与离线验证
 
-**原始池中的每个配置都确认 UB 溢出，才会触发扩展。** 固定输入和 tiling，通过改变编译选项寻找可运行的配置。参数为何能删、各步还剩多少，见 [A5 静态剪枝（6,270 → 2,166 → 2,052）](A5_STATIC_PRUNING.md)。
+**原始池中的每个配置都确认 UB 溢出，才会触发扩展。** 固定输入和 tiling，通过改变编译选项寻找可运行的配置。下图实线表示当前运行时。[570 项通用集合](A5_STATIC_PRUNING.md)及其 [VV、CV、CC 分支](A5_STATIC_PRUNING.md#按核类型剪枝)在建模前筛选候选。
 
 ## 1. 触发与数据流
 
-下图以开启 UB 模型的普通 A5 JIT 为例。绿色表示由编译器参数语义决定的静态剪枝。蓝色表示依赖当前算子或预测结果的动态剪枝。虚线框标出后续按 IR 增加规则的位置。
+下图以开启 UB 模型的普通 A5 JIT 为例。绿色表示由编译器参数语义决定的静态剪枝。蓝色表示依赖当前算子或预测结果的动态剪枝。按核类型的判断复用已有 IR。
 
 ```mermaid
 %%{init: {"flowchart": {"nodeSpacing": 34, "rankSpacing": 26, "wrappingWidth": 255, "padding": 10}}}%%
@@ -15,11 +15,11 @@ flowchart TD
     B -->|否| C["沿用结果或报错"]
     B -->|是| D["按 tiling 分组<br/>复用失败 IR"]
     D --> P["按超限量取下一组"]
-    P --> T{"试探成功？"}
+    P --> X["读取原始 HIVM 模块属性<br/>VV / CV / CC 或未知"]
+    X --> T{"试探成功？"}
     T -->|是| M["缓存并执行优胜项"]
-    T -->|失败或跳过| S["静态剪枝<br/>生成扩展配置<br/>6,270 → 2,052"]
-    S --> E["建模前动态剪枝<br/>按 IR 和试探结果筛选"]
-    X["后续规则插入点<br/>例如合并无效的<br/>outer 开关组合"] -.-> E
+    T -->|失败或跳过| S["通用静态剪枝<br/>6,270 → 570"]
+    S --> E["建模前按类型及静态 TTAdapter 筛选<br/>12 / 18 / 30 / 300 / 570<br/>再应用试探失败后的重试范围"]
     E --> F["按需补 TTAdapter<br/>复用规划前 HIVM"]
     F --> G["预测 UB 峰值"]
     G --> U["建模后动态剪枝<br/>按容量和策略筛选"]
@@ -32,15 +32,14 @@ flowchart TD
     Q -->|否| R["报告无可用配置"]
     classDef fixed fill:#dcfce7,stroke:#15803d,color:#14532d,stroke-width:2px
     classDef adaptive fill:#e0f2fe,stroke:#0369a1,color:#0c4a6e,stroke-width:2px
-    classDef future fill:#f8fafc,stroke:#475569,color:#334155,stroke-dasharray:5 4
+
     class S fixed
-    class E,U adaptive
-    class X future
+    class E,U,X adaptive
 ```
 
-- **静态剪枝在生成器中完成。** [cv_variants 和 backend_variants](ub/adapter.py#L18) 固定 DynamicCV 的 GM 槽数、合并自动多缓冲的 stages 2 和 3。
-- **建模前动态剪枝可以节省建模成本。** [RescueSpace](ub/pruning.py#L35) 先检查原始失败信息，[predict](ub/adapter.py#L421) 在枚举时应用限制。图中两步可在同一次枚举完成。后续能排除整个 CV 布局的规则应放在补编该布局的 TTAdapter 之前。
-- **建模后动态剪枝可以减少试编译。** [容量判断和 screen](../backend/runtime/ub_rescue.py#L317) 使用候选的预测结果，随后[合并等价编译输入](../backend/runtime/ub_rescue.py#L351)。此时该候选已经完成预测。
+- **通用静态剪枝**由[两个生成器](ub/adapter.py#L18-L39)完成。固定 DynamicCV 的 GM 槽数，合并 stages 2 和 3，显式 L1、L0C 固定为 1，同一预取值下用自动关闭代表显式 1111。
+- **建模前动态剪枝可以节省建模成本。** [RescueSpace](ub/pruning.py#L53-L99) 先检查原始失败信息，[predict](ub/adapter.py#L427-L446) 在枚举时应用限制。图中两步可在同一次枚举完成。后续能排除整个 CV 布局的规则应放在补编该布局的 TTAdapter 之前。
+- **建模后动态剪枝可以减少试编译。** [容量判断和 screen](../backend/runtime/ub_rescue.py#L325) 使用候选的预测结果，随后[合并等价编译输入](../backend/runtime/ub_rescue.py#L358)。此时该候选已经完成预测。
 - 仅 A5 的 `autotune` 和 `max_autotune` 使用这条救援路径。默认策略可提前试探并跳过整组枚举。显式短名单、自定义钩子等路径可保留完整枚举。详见[配置选择](A5_RESCUE_SELECTION.md)与 [VF 融合建模](A5_VF_UB_MODEL.md)。
 - 原始池仍执行用户的 `early_config_prune` 和 `perf_model`。扩展配置用 `do_bench` 测速，同组没有有效计时才换下一组，不递归扩展。显式关闭 UB 模型时跳过容量筛选和两轮试编译的 tuning mode，原生回退可能掩盖原始溢出。若仍满足触发条件，`costmodel=False` 跳过两种预测。
 
@@ -71,7 +70,7 @@ TA 的 autotune 和 max_autotune 共用 AutoTilingTuner。未发现名为 fine_t
 | `num_stages` 与 `multibuffer` | (1, False)、(2, True)、(3, True) | 3 个自动请求。2、3 均为打开自动多缓冲，不能推断实际副本数为 2、3 |
 | `multibuffer_mode` | gm、l1、l0c、ub 四层各 1 / 2 | 16 个显式请求。四层全部填写，multibuffer=True，num_stages=None |
 
-完整枚举将自动和显式两条分支相加，共 19 档。通用静态剪枝把自动 2、3 合并为 2，剩 18 档。GM workspace 由编译器联动，GM、L1、L0C 的字节不能直接累加到 UB。
+完整枚举将自动和显式两条分支相加，共 19 档。通用静态剪枝保留自动关、自动开、显式 1112、2111 和 2112，共 5 档。GM workspace 由编译器联动，GM、L1、L0C 的字节不能直接累加到 UB。
 
 ### 2.2 CV Pipeline 流水
 
@@ -98,11 +97,14 @@ TA 的 autotune 和 max_autotune 共用 AutoTilingTuner。未发现名为 fine_t
 | 枚举范围 | CV × 多缓冲 × 预取 × VF | 每个 tiling |
 |---|---|---:|
 | 合法全集 | 55 × 19 × 2 × 3 | 6,270 |
-| 通用静态剪枝 | 19 × 18 × 2 × 3 | 2,052 |
-| 满足独立 VV 条件 | 1 × 4 × 2 × 3 | 24 |
-| MIX 两次实际提交的静态流水试探均失败后的后备范围 | 2 × 3 × 2 × 3 | 36 |
+| 通用静态剪枝 | 19 × 5 × 2 × 3 | 570 |
+| 单个 for 的 CV 或 CC，能排除外层改写 | 10 × 5 × 2 × 3 | 300 |
+| 能确认 DynamicCV 回退 | 1 × 5 × 2 × 3 | 30 |
+| 回退且满足独立核 GM 合并条件 | 1 × 3 × 2 × 3 | 18 |
+| 双 IR 确认的独立 VV | 1 × 2 × 2 × 3 | 12 |
+| MIX 两次静态试探失败的重试范围，含试探 | 最多 2 × 2 × 2 × 3 | 24 或 12 |
 
-后两行是不同的条件分支，不能连续相减。固定显式 L1 和 L0C 后的 684 项是[实验方案](A5_STATIC_PRUNING.md)，不计入通用静态剪枝。枚举量、模型调用量与实际试编译次数分别统计。
+[按核类型剪枝](A5_STATIC_PRUNING.md#按核类型剪枝)以 570 项为共同起点。最后一行是经验重试限制，不能当作编译器等价性证明。试探成功时没有候选展开。[五仓验证](A5_STATIC_PRUNING.md#五仓验证)分别列出模型请求数、实际试编译数和时间。
 
 <details>
 <summary>完整枚举时的模型输入分组示例</summary>
@@ -129,7 +131,7 @@ TA 的 autotune 和 max_autotune 共用 AutoTilingTuner。未发现名为 fine_t
 
 原始 A5 寻优启用 UB 时，[采集模块](../backend/ub_capture.py) 通过后端已有的帮助信息检查打印选项。在同次编译中临时打印 PlanMemory 输入及可用的 VF 融合前模块，按模块、UB 分配、对应溢出诊断及重试迹象筛选。优先关联同一输出流中紧接溢出证据的本地快照。若明确指向本地规划失败但缺少 UB 正文，满足诊断约束时可用配套工具单独重放原始失败的规划 Pass。编译器拒绝提供足够证据时保留未知。成功请求不将快照写入寻优结果。打印和关闭编译器内部并行可能增加原始候选开销，需在 A5 冷缓存对照测量。
 
-[规划前解析](ub/preplan.py) 读取设备规格、显式 UB 分配、对齐、视图、循环携带关系、搬运和多缓冲标记。每个函数单独规划。通用静态剪枝后最多 19 个 CV 请求，每个请求下有 108 个后端组合。完整枚举对应 55 个 CV 请求和每个请求 114 个后端组合。同一 tiling 中优先复用匹配的原始输入，缺失的布局按需生成一次 TTAdapter，转换失败同样缓存。若前端回退，需核对请求属性与实际静态结构。模型可另行重放 VF 相关的部分后端 Pass，无需逐候选执行到 PlanMemory。
+[规划前解析](ub/preplan.py) 读取设备规格、显式 UB 分配、对齐、视图、循环携带关系、搬运和多缓冲标记。每个函数单独规划。通用静态剪枝后最多 19 个 CV 请求，每个请求下有 30 个后端组合。完整枚举对应 55 个 CV 请求和每个请求 114 个后端组合。同一 tiling 中优先复用匹配的原始输入，缺失的布局按需生成一次 TTAdapter，转换失败同样缓存。若前端回退，需核对请求属性与实际静态结构。模型可另行重放 VF 相关的部分后端 Pass，无需逐候选执行到 PlanMemory。
 
 ### 3.2 三类特性如何共同改变缓冲区
 
@@ -242,7 +244,7 @@ python -m third_party.ascend.costmodel.ub.vf_partition \
 2. 先冻结预测，再用独立编译缓存对同一 tiling 的候选取真值，包括预测超限的候选。保存请求、最终下发值、是否回退、模型各项、UB 需求量和容量。不得用目标候选的真实编译结果修正其预测。
 3. 对正值真值 U，逐条计算 `abs(P-U)/U`。成功峰值与失败需求量分开报覆盖率、20% 达标率、最大误差和 P95。未知、无真值与基线自身不进入精度命中数。
 4. 按算子、tiling 和每一档报告溢出召回率、误判数、漏判数、模拟剪枝是否会丢失最后一个可行配置、全量有解组的救援成功率。成功候选还要校验数值正确性。
-5. 全枚举审计每组 6,270 项，通用静态剪枝审计每组 2,052 项。注明所用范围。精度调试可预先固定每个 tiling 不超过 100 个代表组合，含超限和未知项，独立编译时不能按预测值挑样。分别记录前端生成次数、后端调用数、有效测速数和墙钟，不能将评分复用当作后端编译节省。
+5. 全枚举审计每组 6,270 项，通用静态剪枝审计每组 570 项。注明所用范围。精度调试可预先固定每个 tiling 不超过 100 个代表组合，含超限和未知项，独立编译时不能按预测值挑样。分别记录前端生成次数、后端调用数、有效测速数和墙钟，不能将评分复用当作后端编译节省。
 
 代码导航见 [TA 寻优](../backend/runtime/autotuner.py)、[编译器](../backend/compiler.py)、[UB 诊断](../backend/ub_recovery.py) 和 [TTAdapter 模型](ub/adapter.py)。
 

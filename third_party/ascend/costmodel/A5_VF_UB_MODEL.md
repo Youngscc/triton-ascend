@@ -58,7 +58,7 @@ flowchart TD
     K -->|否| M["记录超限或未知，默认不送编"]
 ```
 
-1. [ub_rescue.py](../backend/runtime/ub_rescue.py) 将相同 tiling 的原始失败归组。每组[通用静态剪枝](A5_STATIC_PRUNING.md)将候选从 6,270 项缩至 2,052 项。试探成功可跳过枚举，按组隔离缓存。
+1. [ub_rescue.py](../backend/runtime/ub_rescue.py) 将相同 tiling 的原始失败归组。每组[通用静态剪枝](A5_STATIC_PRUNING.md)将候选从 6,270 项缩至 570 项，再按[核类型和静态 IR](A5_STATIC_PRUNING.md#按核类型剪枝)筛选。试探成功可跳过枚举，按组隔离缓存。
 2. [adapter.predict](ub/adapter.py) 先调用 [Baselines.forecast](ub/dual_ir.py)。对非默认 VF 且有快照与工具时，再调用 [RescuePartitions.resolve](ub/vf_partition.py)。同布局同档已有直接基线时保留原结果。若已报告基线冲突，不借重放覆盖冲突。
 3. 按有效 CV 键寻找 `max-parallel` 来源。优先匹配 UB 份数和预取状态。多个同级可用来源的峰值不一致时，置为 `baseline_conflict`，记录 `vf_conflict`。不会挑选最小峰值。
 4. 缺少工具、快照或映射时，保留双 IR 路径已有的结论。若它也不支持当前变化，峰值保持未知。对于没有同布局来源的跨 CV 变化，只有基础模型具备相应临时空间证据时才能作出估计。
