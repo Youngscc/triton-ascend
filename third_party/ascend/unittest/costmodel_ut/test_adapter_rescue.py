@@ -723,17 +723,73 @@ def test_a5_compact_grid_is_exactly_the_ub_subset():
     layouts = list(model.cv_variants(compact=True))
     modes = list(model.backend_variants(compact=True))
     assert layouts == [cv for cv in model.cv_variants() if cv.get(model.SLOTS[2], 1) == 1]
-    assert modes == [b for b in model.backend_variants() if b.get(model.STAGES) != 3]
-    assert len(layouts) * len(modes) == 2052
-    assert len(list(model.backend_variants(compact=True, vector=True))) == 24
-    assert all(dict(b[model.MODE]).get("ub") in (1, 2) for b in modes if model.MODE in b)
+    expected = [
+        {model.AUTO: False, model.STAGES: 1},
+        {model.AUTO: True, model.STAGES: 2},
+        *({model.AUTO: True, model.MODE: tuple(zip(model.LAYERS, slots))}
+          for slots in ((1, 1, 1, 2), (2, 1, 1, 1), (2, 1, 1, 2))),
+    ]
+    assert modes == [
+        {**mb, model.PRELOAD: preload, model.VF: vf}
+        for mb in expected for preload in (False, True) for vf in model.VF_MODES
+    ]
+    assert len(layouts) * len(modes) == 570
+    vector = list(model.backend_variants(compact=True, vector=True))
+    assert vector == modes[:12]
+    assert list(model.backend_variants(compact=True, fold_gm=True)) == modes[:18]
+
+
+@pytest.mark.parametrize("preload", [False, True])
+def test_compact_single_buffer_request_keeps_preload_and_gm_distinct(monkeypatch, preload):
+    tuner, _ = _load_tuner(monkeypatch, 1, "overflow")
+    key = tuner._run_autotune.__globals__["_request_key"]
+    off = {model.DYNAMIC: False, model.PRELOAD: preload, model.VF: "max-parallel", model.AUTO: False, model.STAGES: 1}
+    slots = dict.fromkeys(model.LAYERS, 1)
+    single = {model.DYNAMIC: False, model.PRELOAD: preload, model.VF: "max-parallel", model.MODE: slots}
+    assert key(single, model, compact=True) == key(off, model)
+    assert key(single, model) != key(off, model)
+    single[model.AUTO] = True
+    single[model.MODE] = tuple(reversed(slots.items()))
+    assert key(single, model, compact=True) == key(off, model)
+    assert key(single, model, compact=True) != key({**off, model.PRELOAD: not preload}, model)
+    for layer in model.LAYERS:
+        other = {**single, model.MODE: {**slots, layer: 2}}
+        assert key(other, model, compact=True) != key(off, model)
+
+
+@pytest.mark.parametrize("launch, ir, compact", [
+    ({}, "module", True),
+    ({"ir_override": "custom.mlir"}, "module", False),
+    ({}, "scope.scope {hivm.preload_num = 1}", False),
+])
+def test_compact_space_requires_standard_ir(monkeypatch, launch, ir, compact):
+    tuner, _ = _load_tuner(monkeypatch, 1, "overflow")
+    ns = tuner._run_autotune.__globals__
+    runtime = ns["_run_tiling"].__globals__
+    monkeypatch.setitem(runtime, "_can_share_trials", lambda *args: True)
+    tuner.parser_mode = "cube"
+    tuner.costmodel_options = {"enable_ub": True, "top_k": None}
+    tuner.ub_rescue_results = {}
+    base = ns["Config"]({"BLOCK": 64}, num_stages=None)
+    failure = model.Failure(300, 256, ir, {model.DYNAMIC: False}, "plan")
+
+    def plan(*args, space):
+        assert (space is not None) == compact
+        return [], [], {}, {}
+
+    monkeypatch.setitem(runtime, "_plan_tiling", plan)
+    ns["_run_tiling"](tuner, (), launch, base, [failure], 0, model, ns["Counter"]())
+
+
+def _module(core):
+    return f"module attributes {{hivm.module_core_type = #hivm.module_core_type<{core}>}} {{\n}}"
 
 
 def test_a5_probe_and_reserved_exchange_routes():
     from third_party.ascend.costmodel.ub.dual_ir import Forecast
     opts = {model.DYNAMIC: False, model.PRELOAD: False}
-    f = model.Failure(300, 256, 'mix_mode = "mix"', opts, "unknown")
-    assert model.RescueSpace("vector", [f]).probe is None
+    f = model.Failure(300, 256, 'mix_mode = "mix"', opts, _module("MIX"))
+    assert model.RescueSpace("vector", [f]).core == "MIX"
     assert not model.RescueSpace("vector", [f]).vector
     assert not model.RescueSpace("mix", [f, f]).probe
     mix = model.RescueSpace("mix", [f])
@@ -753,7 +809,7 @@ def test_a5_probe_stops_early_or_retries_without_duplicate(monkeypatch):
     tuner.parser_mode = "mix"
     tuner.costmodel_options = {"enable_ub": True, "top_k": None}
     base = ns["Config"]({"BLOCK": 64}, num_stages=None)
-    failure = model.Failure(300, 256, 'mix_mode = "mix"', {model.DYNAMIC: False, model.PRELOAD: False}, "unknown")
+    failure = model.Failure(300, 256, 'mix_mode = "mix"', {model.DYNAMIC: False, model.PRELOAD: False}, _module("MIX"))
     probe = ns["_candidate"](base, model.RescueSpace("mix", [failure]).probe)
     seen = []
 
@@ -787,7 +843,7 @@ def test_a5_split_probe_requires_headroom_and_no_source_loop(monkeypatch):
     monkeypatch.setattr(dual_ir, "Baselines", lambda failures: base)
     static = {model.DYNAMIC: False}
     for capacity, loop, reserve in [(256, "", True), (128, "", False), (256, "scf.for ", False)]:
-        failure = model.Failure(400, capacity, 'mix_mode = "aiv"' + loop, static, "plan")
+        failure = model.Failure(400, capacity, 'func.func @f() mix_mode = "aiv"' + loop, static, _module("AIV"))
         space = model.RescueSpace("vector", [failure])
         assert space.reserve_split == reserve
         if reserve:
@@ -806,7 +862,7 @@ def test_static_mix_changes_fusion_before_expansion(monkeypatch, misses):
     tuner.ub_rescue_results = {}
     base = ns["Config"]({"BLOCK": 64}, num_stages=None)
     opts = {model.DYNAMIC: False, model.PRELOAD: True}
-    failure = model.Failure(300, 256, 'mix_mode = "mix"', opts, "plan")
+    failure = model.Failure(300, 256, 'mix_mode = "mix"', opts, _module("MIX"))
     seen = []
 
     def bench(*args, configs, **kwargs):
@@ -831,13 +887,84 @@ def test_static_mix_changes_fusion_before_expansion(monkeypatch, misses):
 
 def test_two_failed_static_probes_limit_speculative_layouts():
     opts = {model.DYNAMIC: False, model.PRELOAD: True}
-    f = model.Failure(300, 256, 'mix_mode = "mix"', opts, "plan")
+    f = model.Failure(300, 256, 'mix_mode = "mix"', opts, _module("MIX"))
     s = model.RescueSpace("mix", [f])
     grid = [{**cv, **b} for cv in model.cv_variants(compact=True) for b in model.backend_variants(compact=True)]
     assert all(s.in_retry_set(g) for g in grid)
     s.retry_static_pair = True
     retry = [g for g in grid if s.in_retry_set(g)]
-    assert len(retry) == 2 * 3 * 2 * 3
+    assert len(retry) == 2 * 2 * 2 * 3
     assert {model.cv_key(g) for g in retry} == {(False, ), (True, 1, 1, 1, False)}
-    assert {dict(g.get(model.MODE, ())).get("gm") for g in retry} == {None, 1, 2}
+    assert {dict(g.get(model.MODE, ())).get("gm") for g in retry} == {None, 2}
     assert all(g in retry for g in s.probes())
+
+
+def test_module_type_uses_only_the_outer_module():
+    from third_party.ascend.costmodel.ub.pruning import module_core_type
+
+    nested = "module {\n  " + _module("AIV") + "\n}"
+    assert module_core_type(nested) is None
+    assert module_core_type('module attributes {hivm.func_core_type = #hivm.func_core_type<AIV>} {}') is None
+    assert module_core_type(_module("MIX") + "hivm.func_core_type = #hivm.func_core_type<AIV>") == "MIX"
+    generic = '"builtin.module"() ({\n}) {hivm.module_core_type = #hivm.module_core_type<AIC>} : () -> ()'
+    assert module_core_type(generic) == "AIC"
+
+
+@pytest.mark.parametrize("core, ops, active, expected", [
+    ("AIV", "", False, 18),  # Missing memory model: keep explicit UB=2.
+    ("MIX", "linalg.matmul", False, 30),
+    ("MIX", "scf.for linalg.matmul", False, 300),
+    ("MIX", "scf.for scf.for linalg.matmul", False, 570),
+    ("MIX", "scf.while linalg.matmul", False, 570),
+    ("MIX", "scf.for ssbuffer.outer_main_loop linalg.matmul", False, 570),
+    ("MIX", "scf.for scope.scope linalg.matmul", False, 30),
+    ("MIX", "scf.for linalg.matmul", True, 570),
+    ("AIC", "linalg.matmul", False, 30),
+    ("AIC", "scf.for linalg.matmul", False, 300),
+    ("AIC", "scf.for scf.for linalg.matmul", False, 570),
+    ("UNKNOWN", "", False, 570),
+])
+def test_compact_layouts_before_ub_prediction(core, ops, active, expected):
+    opts = {model.DYNAMIC: active, model.PRELOAD: False}
+    ir = f'func.func @f() attributes {{mix_mode = "mix"}} {{ {ops} }}'
+    f = model.Failure(300, 256, ir, opts, _module(core))
+    space = model.RescueSpace("mix", [f])
+    rows = [v for v, _ in model.predict([f], space=space)]
+    assert len(rows) == expected
+    assert all(v in rows for v in space.probes())
+    assert len({tuple(v.items()) for v in rows}) == expected
+    assert {v[model.PRELOAD] for v in rows} == {True, False}
+    assert {v[model.VF] for v in rows} == set(model.VF_MODES)
+    if expected <= 30:
+        assert not any(v[model.DYNAMIC] for v in rows)
+    if expected == 300:
+        assert not any(v.get(model.OUTER) for v in rows)
+
+
+def test_static_workspace_and_core_evidence_gate_gm_pruning():
+    from third_party.ascend.costmodel.ub.parameters import WORKSPACE
+
+    def count(core, *, plan="", early=None, workspace=None):
+        f = model.Failure(300, 256, "func.func @f() {}", {model.DYNAMIC: False}, _module(core) + plan,
+                          before_vf=early, request={WORKSPACE: workspace})
+        return len(list(model.predict([f], space=model.RescueSpace("mix", [f]))))
+
+    assert count("AIV", workspace=1) == 30
+    assert count("AIV", workspace=2) == 18
+    assert count("AIV", plan="hivm.part_of_mix") == 30
+    assert count("AIC", early=_module("AIC")) == 18
+    assert count("AIC", early=_module("MIX")) == 30
+    assert count("AIC") == 30
+
+
+def test_standalone_aiv_merges_only_with_positive_model_evidence(monkeypatch):
+    from third_party.ascend.costmodel.ub import dual_ir
+    from third_party.ascend.costmodel.ub.pruning import RescueSpace
+    f = model.Failure(300, 256, 'func.func @f() attributes {mix_mode = "aiv"} {}', {model.DYNAMIC: False},
+                      _module("AIV"))
+    base = SimpleNamespace(models=[SimpleNamespace(vector_only=True)],
+                           forecast=lambda values: dual_ir.Forecast(None, "missing_baseline"))
+    monkeypatch.setattr(dual_ir, "Baselines", lambda *args, **kwargs: base)
+    space = RescueSpace("mix", [f])
+    assert space.vector and len(list(model.predict([f], space=space))) == 12
+    assert len(list(model.predict([f, f], space=RescueSpace("mix", [f, f])))) == 570
