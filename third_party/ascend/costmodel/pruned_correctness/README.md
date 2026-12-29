@@ -1,109 +1,114 @@
-# A5 静态剪枝后的算子精度测试
+# Ascend 950 真机执行指引｜合并后代表配置的精度验证
 
-这个脚本会在 Ascend 950 上逐个运行 `kernels` 里的 pytest 正确性用例。每个测试输入先用真实编译的 IR 确定候选集合，再依次编译、启动和校验全部保留配置。输入构造、参考实现、随机种子覆盖、容差和断言由原测试提供。无需先制造 UB overflow。
+**任务**　在 A5 真机上运行 `kernels/` 下各仓库现有的 pytest 精度用例。先用 Q4 Softmax 验证环境，然后跑全量，最后交付结果目录和异常清单。只做正确性验证，无需跑性能排名或人为制造 UB 溢出。
 
-## 1. 先跑一个算子
+每个输入固定一个 tiling，按 **静态剪枝 → UB 筛选 → 等价合并 → 逐个编译代表配置 → 上卡与原参考结果对比** 执行。A 和 B 合并到 A 时只测 A。不能把 B 记作通过，也不能在 A 通过后跳过其他组。保持原算子的输入、参考实现、精度阈值和断言不变。
 
-在已经能运行这些测试的 A5 环境中加载 CANN，使用安装了对应版本 `torch`、`torch_npu`、`numpy`、`pytest` 和 Triton Ascend 的 Python 3.10+。选择一张空闲卡。下例假定当前目录有 `kernels/` 和解压出来的 `a5-check/`。
+## 1. 准备环境和脚本
+
+- 使用已经加载 CANN 的 A5 实验环境，选择一张空闲卡。保留平台已有的设备分配。脚本会使用进程可见的第 0 张卡。
+- Python 3.10+ 需要能导入 `torch`、`torch_npu`、`numpy`、`pytest` 和 Triton Ascend。不要用 `python -O`，它会禁用断言。
+- **使用本次交付的 `a5-merged-correctness.zip` 里的脚本。** 包里有测试脚本和 UB 模型，设备端另需匹配的 TA 后端与编译器。可核对 [TA 后端源码 1dc1c56a3f](https://github.com/Youngscc/triton-ascend/tree/1dc1c56a3fb7bc9b71096ddf69f27796a9e5fe9b/third_party/ascend/backend) 和 AscendNPU-IR 提交 `4dae2d0b0`。后端的 `ub_rescue._plan_tiling` 需支持 `space` 参数。
+- 在同一个 Bash 会话执行下列命令。默认当前目录有压缩包和 `kernels/`。若算子在别处，只修改 `ROOT`，它应指向各算子仓库的**共同父目录**。每次新任务使用独立的 `JOB`，保存终端打印的绝对路径。
 
 ```bash
-export ASCEND_RT_VISIBLE_DEVICES=0
-RUN="$PWD/a5-check/pruned_correctness/run.py"
 ROOT="$PWD/kernels"
+JOB="$(mktemp -d "$PWD/a5-correctness.XXXXXXXX")"
+python -m zipfile -e "$PWD/a5-merged-correctness.zip" "$JOB"
+RUN="$JOB/a5-check/pruned_correctness/run.py"
+OUT="$JOB/full"
+printf 'ROOT=%s\nJOB=%s\nRUN=%s\nOUT=%s\n' "$ROOT" "$JOB" "$RUN" "$OUT"
 
-# 离线列出候选测试文件，并写入 inventory.json 和 configs.json
-python "$RUN" --root "$ROOT" --list --out inventory
-
-# 只跑 Q4 的 softmax，遍历它实际保留的全部配置
-python "$RUN" --root "$ROOT" --match 'Q4TritonKernel/vllm/7_test__softmax_kernel_vllm.py' \
-  -k test_softmax --out softmax-check
+grep -F 'SELECTION = "rescue-representatives-v1"' "$RUN"
+python "$RUN" --root "$ROOT" --list --out "$JOB/inventory" > "$JOB/inventory.log"
+head -n 1 "$JOB/inventory.log"
+grep -F 'Q4TritonKernel/vllm/7_test__softmax_kernel_vllm.py' "$JOB/inventory.log"
+(cd "$(dirname "$RUN")" && python -c 'import json, sweep; print(json.dumps(sweep.check_environment(), indent=2))')
 ```
 
-直接在 `triton-ascend-ub_cost` 仓库运行时，把 `RUN` 改为 `"$PWD/third_party/ascend/costmodel/pruned_correctness/run.py"`，把 `ROOT` 指向存放五个算子仓库的父目录。保留脚本旁边上一级的 [ub](../ub/) 目录。
+若已解压，省略解压命令，将 `RUN` 指向包内 `a5-check/pruned_correctness/run.py` 的绝对路径，保留同级的 [ub 模型目录](../ub/)。直接使用仓库工作树时，入口在 `third_party/ascend/costmodel/pruned_correctness/run.py`，同样要核对上面的版本标记。
 
-脚本针对 `ub_cost` 工作树的 A5 后端编写。本次核对的 TA 基线为 `1debb3c40c`，AscendNPU-IR 为 `4dae2d0b0`。压缩包带有静态剪枝 Python 源码，设备端仍需安装匹配的 TA 后端和编译器。启动时会检查设备、精确编译接口、`--enable-tuning-mode` 和 IR dump 支持，把实际后端与编译器路径写入 `manifest.json`。如果预检失败，先核对当前 Python 导入的 Triton 与使用的 `bishengir-compile`。
+**执行前核对**　版本标记应匹配，预检应识别 A5，并输出实际的 `backend`、`planner`、`compiler`、`optimizer` 路径。若预检失败，先检查当前 Python 导入路径和编译器的 tuning mode、IR dump 支持。若 `optimizer` 为空，记录缺少同目录 `bishengir-opt`，这会限制 VF 建模。不要手工指定 570 个配置来绕过预检。
 
-## 2. 跑五个仓库
+## 2. 先跑一个有数值断言的用例
 
 ```bash
-# 全量。每个测试的所有 pytest 参数实例都会执行
-python -u "$RUN" --root "$ROOT" --out all-check
-
-# 中断后用相同参数继续
-python -u "$RUN" --root "$ROOT" --out all-check --resume
-
-# 在另一终端随时汇总已经写入的记录，无需设备
-python "$RUN" --out all-check --report
+python -u "$RUN" --root "$ROOT" \
+  --match 'Q4TritonKernel/vllm/7_test__softmax_kernel_vllm.py' \
+  -k 'test_softmax and not performance' --out "$JOB/smoke"
+cat "$JOB/smoke/summary.json"
+head -n 3 "$JOB/smoke/selection.csv"
+head -n 3 "$JOB/smoke/results.csv"
 ```
 
-全量会将 shape、dtype、实际启动的 kernel 和候选组合相乘，可能需要很长时间。可以先用下面的命令控制范围，各次使用不同的输出目录。
+Softmax 的原测试用 `torch.testing.assert_close` 对比 PyTorch 输出并检查每行之和。确认 `selected_ids` 非空、`results.csv` 至少一条 `passed`、对应 `launches > 0` 且 `checks` 非空。先排查 `incorrect`、`planning_error`、未完成文件或没有实际启动的原因，再启动全量。若没有 Q4 仓库，改选可用仓库中带数值断言的用例，并记录替代用例。
+
+## 3. 执行全量验证
 
 ```bash
-# 快速检查。每个测试函数只取 pytest 收集到的第一条参数实例
-python -u "$RUN" --root "$ROOT" --cases-per-test 1 --out first-cases
-
-# 只看一个文件和特定全局配置编号，实际执行与剪枝结果的交集
-python -u "$RUN" --root "$ROOT" --match 'Q4TritonKernel/test_l2norm_fwd_kernel_opt.py' \
-  -k test_l2norm_fwd --configs 0,1,2,6,7,8 --out l2norm-check
+python -u "$RUN" --root "$ROOT" --out "$OUT" --tiling 0 --seed 42 --timeout 600
 ```
 
-| 参数 | 含义 |
+全量扫描 `ROOT` 下实际存在的仓库，包括 `Customer_Kernels`、`Q2TritonKernel`、`Q3TritonKernel`、`Q4TritonKernel`、`kda_Kernel`。缺失的仓库在交付时列明。全量命令不加 `--match`、`-k`、`--cases-per-test` 或 `--configs`，让每个 pytest 参数实例跑完它的全部代表。
+
+| 环节 | 脚本实际行为 |
 | --- | --- |
-| `--match` | 对相对于 `--root` 的文件路径做子串匹配，也可以只传仓库名 |
-| `-k` | 传给 pytest 的用例筛选表达式 |
-| `--cases-per-test N` | 每个测试函数最多取前 N 个参数实例，默认 0 表示全部。第一条可能被原测试跳过 |
-| `--tiling N` | 原算子使用 Ascend autotune 时，在原候选经自身过滤后固定第 N 个 tiling，从 0 开始，默认 0。直接启动的 kernel 沿用原 tiling |
-| `--configs` | 逗号分隔的全局 ID，省略时遍历该输入全部静态候选 |
-| `--timeout` | 每次探测或单次配置测试允许的秒数，默认 600。超时会终止这个文件的子进程并继续下一个文件 |
-| `--seed` | 每次重放前设置 Python、NumPy、torch、NPU 的种子，默认 42。原测试内部可以重新设种子 |
-| `--pytest-arg=...` | 给 pytest 附加一个参数，可重复。需要指定输入数据时配合 `--match` 使用，例如 `--pytest-arg=--ptfile_path=/data/input.pt` |
+| 固定 tiling | Ascend autotune 取原候选经过自身过滤后的第 0 个 tiling。直接启动的 kernel 沿用原 tiling。全量覆盖这一 tiling 下的代表配置 |
+| 探测 | 配置 0 关闭 DynamicCV、MultiBuffer 和 Preload，使用 `num_stages=1`、`max-parallel`。成功或确认溢出时利用真实 IR 建模。探测本身不算精度通过 |
+| 选代表 | [sweep.py](sweep.py) 使用 TTAdapter、本地 PlanMemory 前的 HIVM 和可用的 VF Fusion 前 IR，按需补编译 TTAdapter。复用 `_plan_tiling()` 和 `_unique_trials()`，取提前退出前的完整代表集合 |
+| 上卡 | [run.py](run.py) 每轮固定一个目标入口和代表 ID，重新执行 pytest。核对编译 metadata、启动缓存键，同步 NPU，检查启动后的数值断言。多个 kernel 串联时验证原测试最终输出 |
 
-每个文件使用独立进程、临时工作目录和 Triton 磁盘缓存。测试代码会真实运行，请使用可信的算子仓库。部分仓库需要额外 Python 包、可用的测试数据或网络，例如 Q2 Mamba 的 fixture 可能下载默认输入。临时目录中的相对数据路径会与仓库目录不同。使用绝对路径指定外部数据。
+各测试文件在独立子进程和临时目录执行。额外测试数据请使用绝对路径。600 秒是单次探测或单个配置的超时。超时会终止当前文件的子进程，控制器继续处理下一文件。
 
-## 3. 逐个组合怎么测
+### 查看进度和中断续跑
 
-1. 递归扫描五仓 Python 文件。显式传入含测试的文件，包含名字带编号的文件、内嵌测试、unittest 类和动态构造测试方法的常见写法。排除常见性能函数与 `perftest` 标记。以 pytest 实际收集和实际启动的 JIT 入口为准。
-2. 用配置 0 探测该测试，保留原 shape 和 tiling。配置 0 关闭 DynamicCV、MultiBuffer、Preload，使用 `num_stages=1` 和 `max-parallel`。从 TTAdapter 和本地 PlanMemory 前的 HIVM 调用 [RescueSpace](../ub/pruning.py) 判型。MIX 的早期 workspace 规划不能代替最终 UB 规划。缺乏可靠证据时保留通用 570 项。
-3. 用 [adapter.py](../ub/adapter.py) 的两组 `compact=True` 生成器枚举静态候选。不会按预测 UB、性能排名、前几个成功配置或动态重试预算缩短列表。同一入口在一个测试里出现多种特化时取各自候选的并集。
+以下命令按需单独使用。新会话中先按第 1 步保存的路径恢复 `ROOT`、`JOB`、`RUN` 和 `OUT`。不要重复创建任务目录，也不要在同一输出目录同时启动两次验证。
 
-| 实际证据 | 每个入口的配置数 |
-| --- | ---: |
-| VV 满足纯向量合并条件 | 12 |
-| 只能合并 GM 且 DynamicCV 无效 | 18 |
-| 只能排除 DynamicCV | 30 |
-| CV 仅能合并外层循环开关 | 300 |
-| 保留全部通用组合 | 570 |
+```bash
+# 有 manifest.json 后可随时重建汇总，无需上卡。运行中存在未完成文件时可能返回非零
+python "$RUN" --out "$OUT" --report
 
-4. 每轮只替换一个 JIT 入口的编译参数。原测试调用多个 kernel 时，其余入口固定配置 0。如果探测失败，前序入口有通过的配置时可固定使用首个通过的配置。无法运行的前序 kernel 可能阻止发现后续入口。每个配置都会重新执行 pytest 的 setup、测试和 teardown。
-5. 在 JIT 入口清理原来的编译选项，保留真正的函数实参和 tiling。显式 `multibuffer_mode` 不传 `num_stages`。通过后端的 `expanded` 试编译和精确请求作用域固定候选，避免由 autotune 自动选出其他组合。先执行编译，再检查 metadata，真正启动后比对编译缓存键，并同步 NPU。二进制相同的不同配置仍各自执行。
-6. 以原测试为精度依据。只有目标 kernel 启动、同步成功、pytest 通过且启动后执行了可识别的数值断言，才记录通过。可识别的模式包括 `torch.testing.assert_close`、常见 `assert_close` 辅助函数、`assert torch.allclose(...)` 和部分误差阈值检查。
+# 仅在原进程退出后续跑，保持源码、环境、路径和参数一致
+python -u "$RUN" --root "$ROOT" --out "$OUT" --tiling 0 --seed 42 --timeout 600 --resume
+```
 
-精度结论受原测试参考实现与容差限制。多 kernel 测试检查的是整个算子的输出，脚本不能证明每个中间量都被独立校验。没有现成的输入和参考结果、只定义了 JIT 辅助函数、只执行了参考实现，或者只检查 shape 的情况，均不能据此认定精度通过。脚本不生成任意指针输入，未覆盖的定义在覆盖表中可查。
+`--resume` 跳过已完成文件与已有记录的配置，超时和失败记录也会保留。需要复测时用新目录。按 `results.csv` 的 `file`、`node`、`config` 缩小范围。`--configs` 按全局 ID 和本次代表集合取交集，ID 由 `configs.json` 查询。示例仅用于单独排查。
 
-## 4. 查看结果
+```bash
+python -u "$RUN" --root "$ROOT" --match 'Q4TritonKernel/vllm/7_test__softmax_kernel_vllm.py' \
+  -k 'test_softmax and not performance' --configs 0 --out "$JOB/recheck-softmax-0"
+```
 
-优先查看 `results.csv` 的 `incorrect` 行，再检查 `coverage.csv` 中没有任何通过记录的入口。全局 ID 由 `configs.json` 决定，编号不随算子重新排列。比如 0、1、2 只改变 VF 方式，6、7、8 在自动双缓冲下改变 VF 方式。
+## 4. 判断结果和排查异常
 
-| 文件 | 用途 |
+先看 `selection.csv`。每行对应一个 pytest 实例、kernel 入口和特化。**代表数 = 筛选后数量 `eligible` − 合并掉的数量 `merged`**。同一入口的不同特化可以共享 ID，核对回放时按 `(node, kernel, config)` 去重。没有代表时不回退到静态全集。
+
+| 文件与状态 | 处理方式 |
 | --- | --- |
-| `summary.json` | 总数、基线探测结果、未完成的测试文件 |
-| `results.csv` | 每行一个测试实例、目标 kernel 和配置。包含请求参数、数值检查、诊断与相对日志路径 |
-| `coverage.csv` | 每个 JIT 定义是否尝试过、是否至少有一次通过、各状态计数。包含辅助函数，筛选运行时也列出全目录定义 |
-| `files/*/probes.jsonl` | 每个测试的基线结果、实际发现的入口和静态 ID 列表。诊断中能看到缺少 IR 等原因 |
-| `files/*/rows.jsonl` | 每次尝试即时追加，记录编译缓存键、产物 SHA-256、常量、DynamicCV 解析状态和数值检查等 |
-| `files/*/test.log` | 原始输出和错误上下文。按 `BEGIN`、`GRID`、`END` 查找进度。回放结果单独收集，忽略 pytest 默认终端的 `no tests ran` 提示 |
-| `files/*/error.json` | pytest 未成功收集、文件级超时或子进程异常 |
+| `selection.csv` 的 `planning_error` | 检查 `detail`、`adapter_failures` 和日志，区分缺少 IR、规划失败与补编译失败 |
+| `no_representative` / `filtered_by_id` | 分别表示没有代表或指定 ID 未入选。都属于未覆盖，不能断言真机一定溢出 |
+| `results.csv` 的 `passed` | 目标实际启动、同步、原测试通过且执行了可识别的数值断言 |
+| `passed_fallback` | 请求 DynamicCV 开启，实际回退到关闭后通过。单独计数，不能据此证明 DynamicCV 开启时正确 |
+| `incorrect` | 数值断言失败。保留完整用例名、目标入口、配置 ID、`requested`、`detail`、`log`，用新目录复测 |
+| `ub_overflow` / `compile_failed` | 两类编译失败分别统计，均无精度结论 |
+| `unverified` / `no_kernel` / `skipped` | 断言证据不足、调用次数变化、未启动目标或跳过。列出未验证原因 |
+| 其他异常 | 分开记录参数不匹配、启动失败、其他入口失败、测试异常、超时和进程退出。按 `log` 查看对应 `files/*/test.log` |
 
-| 状态 | 怎样理解 |
-| --- | --- |
-| `passed` | 请求与后端 metadata 匹配，执行并通过了原测试的数值检查 |
-| `passed_fallback` | 请求开启 DynamicCV，后端解析为关闭，回退产物通过数值检查。应与开启 DynamicCV 的通过记录分开统计 |
-| `incorrect` | 启动后出现可定位到数值比较的断言失败 |
-| `ub_overflow` / `compile_failed` | 有编译器 UB 超容证据，或其他编译失败。都没有精度结论 |
-| `option_mismatch` | 参数或试编译阶段未能确认，不能归到目标组合 |
-| `launch_error` / `companion_failed` | 启动或同步失败，或同一测试所需的其他 kernel 失败 |
-| `unverified` / `no_kernel` | 没识别到数值检查，或没有启动目标 kernel |
-| `skipped` / `test_failed` | 测试跳过、预期失败，或其他测试异常 |
-| `timeout` / `worker_error` | 单项超时或进程退出，检查日志之后续跑 |
+**已知用例**　`Customer_Kernels/ZJ_swiglu/fused_swiglu.py` 的 `test_fused_swiglu_acc` 用 `torch.allclose` 分支打印比较结果，数值不一致时也可能正常返回。遇到 `unverified` 时检查日志里的 `Triton and Torch differ`，保留原文并单列疑似差异，不要仅凭 pytest 返回值判通过。
 
-`--resume` 跳过已完成文件和已有结论的配置，未完成文件会重新探测。已写入的错误与超时记录也保留，重测这些记录时指定新的输出目录。更换源码、编译器、环境或筛选条件后也使用新目录。退出码 0 表示有通过记录、所有已尝试入口至少有一次通过且没有未完成文件或需要排查的结果，仍可能有单独的编译失败和跳过。完整覆盖范围以 CSV 为准。
+**规模参考**　本地对 Customer_Kernels 的 58 个 JIT 入口各取一个输入，静态候选共 13,476 个，UB 筛选后 4,634 个，合并后 4,064 个，平均每个入口 70.07 个，中位数 12 个。4 个输入没有代表。这里只统计模型选出的配置，未进行真机精度验证或最终二进制去重。实际数量随 shape、dtype、tiling 和编译器变化，无需凑齐这些数字。
+
+## 5. 回传结果
+
+即使程序退出码非零，也保留结果目录。退出码 0 仍可能包含单个编译失败或跳过。以脚本报告为准，pytest 终端的 `no tests ran` 提示不能单独说明是否发生回放。
+
+```bash
+cat "$OUT/summary.json"
+tar -czf "$JOB/a5-correctness-results.tar.gz" -C "$JOB" smoke full
+```
+
+交付压缩包路径，并在回复中列出以下内容。
+
+1. 实际设备、TA 与编译器路径、已运行和缺失的仓库、`incomplete_files`。环境和参数见 `manifest.json`。
+2. 选中、没有代表、规划失败的特化数，尝试过的 kernel 数，各回放状态的数量。将 `passed` 和 `passed_fallback` 分列。用 `coverage.csv` 标出没有通过记录的入口，其中可能包含仅供调用的 JIT 辅助函数。
+3. 所有 `incorrect`、疑似数值差异和未覆盖原因，附复现命令与日志路径。保留 `files/*/probes.jsonl`、`rows.jsonl`、`test.log` 和存在的 `error.json`，便于按配置追查。

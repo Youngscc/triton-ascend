@@ -1,11 +1,13 @@
-"""A5 static grid and exact-launch hooks. Installed in an isolated pytest worker only."""
+"""A5 rescue representatives and exact-launch hooks for an isolated pytest worker."""
 from __future__ import annotations
 
 import hashlib
 import inspect
 import sys
+from collections import Counter
 from functools import lru_cache
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ub import adapter as a
@@ -24,26 +26,57 @@ def grid(space=None):
 
 
 CONFIGS = list(grid())
-INDEX = {tuple(v.items()): i for i, v in enumerate(CONFIGS)}
+INDEX = {frozenset(v.items()): i for i, v in enumerate(CONFIGS)}
 BASE = CONFIGS[0]  # static CV, single buffer, no preload, max-parallel
 ALL = tuple(range(len(CONFIGS)))
 
 
-def static_ids(ttadapter, preplan, before_vf=None):
-    """The same evidence may come from a successful probe or an overflow diagnostic."""
+def baseline(ttadapter, preplan, before_vf=None, optimizer=None):
+    """A successful probe supplies IR, but is not a confirmed overflow."""
     hardware = read_ub_hardware(preplan)
-    sample = a.Failure(
+    return a.Failure(
         None,
         hardware.capacity_bytes,
         ttadapter,
         BASE,
         preplan=preplan,
         before_vf=before_vf,
-        request=BASE,
+        optimizer=optimizer,
         target=hardware.target,
     )
+
+
+def static_ids(ttadapter, preplan, before_vf=None):
+    """Static inventory for offline comparisons only."""
+    space = a.RescueSpace(None, [baseline(ttadapter, preplan, before_vf)])
+    return tuple(INDEX[frozenset(v.items())] for v in grid(space)), space.core
+
+
+def representatives(jit, args, kwargs, sample):
+    """Plan a fixed JIT specialization, stopping before benchmark early exit."""
+    from triton import Config
+    from triton.backends.ascend.runtime.ub_rescue import _plan_tiling
+
+    if not sample.preplan:
+        raise ValueError(sample.capture_reason or "Missing local PlanMemory input")
+    # At JIT entry the original tiling is already bound. Keep it in the launch,
+    # without injecting Config's default warp, CTA or stage counts.
+    launch = launch_args(kwargs, jit.arg_names)
+    base = Config({}, num_warps=None, num_ctas=None, num_stages=None)
+    tuner = SimpleNamespace(
+        fn=jit, arg_names=jit.arg_names, nargs=dict(zip(jit.arg_names, args)),
+        costmodel_options={"enable_ub": True, "enable_perf": False},
+    )
     space = a.RescueSpace(None, [sample])
-    return tuple(INDEX[tuple(v.items())] for v in grid(space)), space.core
+    stats = Counter()
+    primary, fallback, aliases, results = _plan_tiling(tuner, launch, base, [sample], 0, a, stats, space=space)
+    # candidate_id is local to the reduced space. Keep global IDs stable across kernels.
+    ids = [INDEX[frozenset(config.all_kwargs().items())] for config in (*primary, *fallback)]
+    rejected = Counter(row["reason"] for row in results.values() if not row["ub_eligible"])
+    return dict(
+        core=space.core, static=len(results), eligible=stats["ub_eligible"], merged=len(aliases), ids=ids,
+        rejected=dict(rejected), adapter_calls=stats["adapter_calls"], adapter_failures=stats["adapter_failures"],
+    )
 
 
 def dump_inputs(result, capture):
@@ -66,11 +99,15 @@ def dump_inputs(result, capture):
     return local[0], vf[0] if len(vf) == 1 else None
 
 
+def launch_args(kwargs, names):
+    return {k: v for k, v in kwargs.items() if k in names or (k not in a.FIELDS and k != "ascend_ub_trial")}
+
+
 def inject(kwargs, names, values, phase):
     conflict = set(names).intersection(values)
     if conflict:
         raise ValueError(f"JIT operands collide with compiler options: {sorted(conflict)}")
-    opts = {k: v for k, v in kwargs.items() if k not in a.FIELDS or k in names}
+    opts = launch_args(kwargs, names)
     return dict(opts, **values, ascend_ub_trial=phase)
 
 
@@ -97,6 +134,7 @@ def check_environment():
     import triton
     from triton.backends.ascend import compiler, utils, ub_capture
     from triton.backends.ascend.runtime.autotuner import AutoTilingTuner
+    from triton.backends.ascend.runtime import ub_rescue
     from triton.backends.ascend.reuse.context import exact_request_scope  # noqa: F401
     from triton.runtime import driver
 
@@ -110,6 +148,8 @@ def check_environment():
         raise RuntimeError(f"Expected A5, got {target}")
     if not hasattr(AutoTilingTuner, "_tune_and_launch") or not hasattr(compiler, "_run_vendor_npubin"):
         raise RuntimeError("Use the triton-ascend ub_cost backend.")
+    if "space" not in inspect.signature(ub_rescue._plan_tiling).parameters:
+        raise RuntimeError("Use the ub_cost backend with compact rescue planning support.")
     compiler_path = utils._get_npucompiler_path()[0]
     help_text = utils._probe_bishengir_compile_help()
     cmd = ["bishengir-compile", "in.mlir", "--enable-triton-kernel-compile=true"]
@@ -124,6 +164,8 @@ def check_environment():
         triton=triton.__version__,
         backend=compiler.__file__,
         compiler=compiler_path,
+        planner=ub_rescue.__file__,
+        optimizer=ub_capture.sibling_optimizer(compiler_path),
         adapter=a.__file__,
     )
 
@@ -139,6 +181,7 @@ class Sweep:
         from triton.runtime.jit import JITFunction
 
         self.root = root
+        self.samples = {}
         self.profiles = {}
         self.capture, self.exact, self.overflow = ub_capture, exact_request_scope, overflow_record
         self.vendor = compiler._run_vendor_npubin
@@ -159,8 +202,10 @@ class Sweep:
         self.active = False
         self.companions = {}
 
-    def start(self, target, index):
+    def start(self, target, index, replay=None):
         self.target, self.index = target, index
+        self.target_calls = [index in replay["profiles"][h]["ids"] for h in replay["calls"]] if target else []
+        self.call_index = 0
         self.active = True
         self.entries = {}
         if not target:
@@ -180,10 +225,29 @@ class Sweep:
         if self.active and phase == "original" and hasattr(result, "stderr"):
             try:
                 plan, vf = dump_inputs(result, self.capture)
-                self.profiles[metadata["hash"]] = static_ids(Path(cmd[1]).read_text(), plan, vf)
+                self.samples[metadata["hash"]] = baseline(
+                    Path(cmd[1]).read_text(), plan, vf, self.capture.sibling_optimizer(cmd[0])
+                )
             except (ValueError, RuntimeError, NotImplementedError) as exc:
-                self.profiles[metadata["hash"]] = ALL, str(exc)[:200]
+                self.samples[metadata["hash"]] = str(exc)
         return result
+
+    def plan(self, key, jit, args, kwargs, fingerprint, sample):
+        # Only cache the selection, not the full module dumps.
+        if fingerprint not in self.profiles:
+            try:
+                if not isinstance(sample, a.Failure):
+                    raise ValueError(sample or "No baseline IR captured")
+                profile = representatives(jit, args, kwargs, sample)
+            except Exception as exc:
+                profile = dict(ids=[], error=f"{type(exc).__name__}: {exc}"[:400])
+            self.profiles[fingerprint] = profile
+        profile = self.profiles[fingerprint]
+        entry = self.entries.setdefault(key, dict(ids=[], profiles={}, calls=[]))
+        entry["calls"].append(fingerprint)
+        if fingerprint not in entry["profiles"]:
+            entry["profiles"][fingerprint] = profile
+            entry["ids"] = list(dict.fromkeys(entry["ids"] + profile["ids"]))
 
     @lru_cache(None)
     def identity(self, fn):
@@ -200,7 +264,11 @@ class Sweep:
         if not key:
             return self.original(jit, *args, **kwargs)
         target = key == self.target
-        entry = self.entries.setdefault(key, {"ids": set(), "evidence": set()})
+        if target:
+            # One pytest item can launch this function with different specializations.
+            # Only vary the calls for which this ID was a representative.
+            target = self.call_index < len(self.target_calls) and self.target_calls[self.call_index]
+            self.call_index += 1
         index = self.index if target else self.companions.get(key, 0)
         phase = "expanded" if target or index else "original"
         values = CONFIGS[index]
@@ -212,11 +280,9 @@ class Sweep:
                 kernel = self.original(jit, *args, **dict(opts, warmup=True))
                 status = "option_mismatch"
                 fallback = validate(kernel.metadata, values, phase)
-                if not target:
-                    ids, evidence = self.profiles.get(kernel.hash, (ALL, "no unique IR"))
-                    entry["ids"].update(ids)
-                    entry["evidence"].add(str(evidence))
-                else:
+                if phase == "original":
+                    self.plan(key, jit, args, kwargs, kernel.hash, self.samples.pop(kernel.hash, None))
+                if target:
                     self.fallback |= fallback
                     if kernel.hash not in self.binaries:
                         md = kernel.metadata
@@ -243,16 +309,12 @@ class Sweep:
             record = self.overflow(exc)
             if record:
                 status = "ub_overflow"
-                if not target and record[3]:
-                    try:
-                        ids, evidence = static_ids(record[1], record[3], record[6] if len(record) > 6 else None)
-                        entry["ids"].update(ids)
-                        entry["evidence"].add(str(evidence))
-                    except (ValueError, RuntimeError, NotImplementedError) as error:
-                        entry["evidence"].add(str(error)[:200])
-            if not target and (not record or not entry["ids"]):
-                entry["ids"].update(ALL)
-                entry["evidence"].add("no unique IR")
+                if phase == "original":
+                    sample = a.Failure(*record[0], *record[1:], request=BASE)
+                    fingerprint = "overflow-" + hashlib.sha256((sample.ir + (sample.preplan or "")).encode()).hexdigest()
+                    self.plan(key, jit, args, kwargs, fingerprint, sample)
+            elif phase == "original" and status != "launch_error":
+                self.plan(key, jit, args, kwargs, f"error-{key}", str(exc))
             if self.target and not target:
                 status = "companion_failed"
             self.failure = status, f"{key}: {type(exc).__name__}: {exc}"[:1500]

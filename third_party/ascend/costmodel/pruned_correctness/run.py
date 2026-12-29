@@ -1,4 +1,4 @@
-"""Replay real pytest correctness tests for every statically retained A5 request."""
+"""Replay pytest correctness tests for A5 rescue representatives after UB screening and merging."""
 from __future__ import annotations
 
 import argparse
@@ -22,6 +22,7 @@ from pathlib import Path
 from sweep import ALL, CONFIGS, Sweep, check_environment
 
 HERE = Path(__file__).resolve()
+SELECTION = "rescue-representatives-v1"
 PERF = re.compile(r"(?:^|_)(?:perf(?:ormance)?|bench(?:mark)?|mbu|mfu|profil(?:e|ing))(?:_|$)", re.I)
 NUMERIC = re.compile(r"\b(?:allclose|isclose|equal|diff\w*|\w+_diff|err(?:or)?\w*|\w+_err|tol\w*|[ar]tol)\b", re.I)
 CHECK = re.compile(r"^_?assert_(?:verbose_)?(?:allclose|close|equal|almost_equal|array_equal)(?:_|$)")
@@ -131,7 +132,7 @@ class Tests:
                 ):
                     self.sweep.numeric_failure = True
 
-    def execute(self, item, target, index):
+    def execute(self, item, target, index, replay=None):
         import numpy as np
         import torch
         from _pytest.runner import runtestprotocol
@@ -144,7 +145,7 @@ class Tests:
         np.random.seed(self.args.seed)
         torch.manual_seed(self.args.seed)
         torch.npu.manual_seed_all(self.args.seed)
-        sweep.start(target, index)
+        sweep.start(target, index, replay)
         started = time.monotonic()
         try:
             reports = runtestprotocol(item, log=False, nextitem=None)
@@ -170,19 +171,13 @@ class Tests:
             companions=sweep.companions,
         )
         if target:
-            extra = {
-                key: sorted(info["ids"])
-                for key, info in sweep.entries.items()
-                if key != target and key not in self.known
-            }
+            extra = {k: v for k, v in sweep.entries.items() if k not in self.known}
             if extra:
                 row["discovered"] = extra
                 self.known.update(extra)
             append(self.folder / "rows.jsonl", row)
         else:
-            row["entries"] = {
-                k: dict(ids=sorted(v["ids"]), evidence=sorted(v["evidence"])) for k, v in sweep.entries.items()
-            }
+            row["entries"] = sweep.entries
             append(self.folder / "probes.jsonl", row)
         (self.folder / "current.json").unlink()
         return row
@@ -202,26 +197,22 @@ class Tests:
             self.count += 1
             probe = self.execute(item, None, None)
             todo = dict(probe["entries"])
-            for key, ids in self.discovered[item.nodeid].items():
-                todo.setdefault(key, dict(ids=ids))
+            for key, entry in self.discovered[item.nodeid].items():
+                todo.setdefault(key, entry)
             self.known = set(todo)
-            visited = set()
             while todo:
                 target = next(iter(todo))
                 profile = todo.pop(target)
-                visited.add(target)
                 candidates = [i for i in profile["ids"] if i in self.args.configs]
-                print(f"GRID {item.nodeid} {target} {len(candidates)} / {len(profile['ids'])}", flush=True)
+                print(f"REPS {item.nodeid} {target} {len(candidates)} / {len(profile['ids'])}", flush=True)
                 for index in candidates:
                     identity = (item.nodeid, target, index)
                     if identity in self.done:
                         continue
-                    trial = self.execute(item, target, index)
+                    trial = self.execute(item, target, index, profile)
                     self.done[identity] = trial["status"]
                     # A previously overflowing first kernel may have hidden a later entry.
-                    for key, info in self.sweep.entries.items():
-                        if key not in visited and key not in todo:
-                            todo[key] = dict(ids=sorted(info["ids"]))
+                    todo.update(trial.get("discovered", {}))
                 # If the probe failed upstream, lock a verified request before testing later kernels.
                 if probe["status"] != "probed":
                     for index in candidates:
@@ -246,6 +237,8 @@ def verdict(reports, sweep):
         return ("probed" if sweep.entries else "no_kernel"), ""
     if not sweep.launched:
         return "no_kernel", ""
+    if sweep.call_index != len(sweep.target_calls) or sweep.launched != sum(sweep.target_calls):
+        return "unverified", "Target call count changed between the probe and replay"
     if not sweep.checks:
         return "unverified", "No recognized numerical assertion after the target launch"
     return ("passed_fallback" if sweep.fallback else "passed"), ""
@@ -328,9 +321,37 @@ def folder_for(out, rel):
     return out / "files" / hashlib.sha256(rel.encode()).hexdigest()[:16]
 
 
+def selection_report(args, entries):
+    counts = collections.Counter()
+    allowed = set(args.configs)
+    with (args.out / "selection.csv").open("w", newline="", encoding="utf-8") as out:
+        writer = csv.writer(out)
+        writer.writerow([
+            "node", "kernel", "specialization", "core", "static", "eligible", "merged", "representatives",
+            "selected_ids", "status", "adapter_calls", "adapter_failures", "detail",
+        ])
+        for (node, kernel), entry in entries.items():
+            for fingerprint, plan in entry["profiles"].items():
+                selected = [i for i in plan["ids"] if i in allowed]
+                if plan.get("error") or plan.get("adapter_failures"):
+                    status = "planning_error"
+                elif not plan["ids"]:
+                    status = "no_representative"
+                else:
+                    status = "selected" if selected else "filtered_by_id"
+                counts[status] += 1
+                writer.writerow([
+                    node, kernel, fingerprint, plan.get("core"), plan.get("static"), plan.get("eligible"),
+                    plan.get("merged"), len(plan["ids"]), json.dumps(selected), status, plan.get("adapter_calls"),
+                    plan.get("adapter_failures"), plan.get("error") or json.dumps(plan["rejected"]),
+                ])
+    return counts
+
+
 def report(args, files, kernels):
     totals, probes = collections.Counter(), collections.Counter()
     failures, exercised, verified = [], set(), set()
+    entries = {}
     per_kernel = collections.defaultdict(collections.Counter)
     with (args.out / "results.csv").open("w", newline="", encoding="utf-8") as out:
         writer = csv.writer(out)
@@ -354,9 +375,14 @@ def report(args, files, kernels):
             folder = folder_for(args.out, rel)
             if not (folder / "complete").exists():
                 failures.append(rel)
-            last = {r["node"]: r["status"] for r in rows(folder / "probes.jsonl")}
-            probes.update(last.values())
+            last = {r["node"]: r for r in rows(folder / "probes.jsonl")}
+            probes.update(r["status"] for r in last.values())
+            for node, probe in last.items():
+                for kernel, entry in probe["entries"].items():
+                    entries[node, kernel] = entry
             for row in rows(folder / "rows.jsonl"):
+                for kernel, entry in row.get("discovered", {}).items():
+                    entries.setdefault((row["node"], kernel), entry)
                 totals[row["status"]] += 1
                 per_kernel[row["kernel"]][row["status"]] += 1
                 exercised.add(row["kernel"])
@@ -388,7 +414,9 @@ def report(args, files, kernels):
         writer.writerow(["definition", "attempted", "has_passing_case", *sorted(totals)])
         for key in sorted(set(kernels) | exercised):
             writer.writerow([key, key in exercised, key in verified, *(per_kernel[key][s] for s in sorted(totals))])
+    selection = selection_report(args, entries)
     summary = dict(
+        selection=selection,
         results=totals,
         probes=probes,
         kernels_attempted=len(exercised),
@@ -400,6 +428,7 @@ def report(args, files, kernels):
     return int(
         bool(
             failures
+            or selection["planning_error"]
             or not verified
             or exercised - verified
             or set(totals) - {"passed", "passed_fallback", "ub_overflow", "compile_failed", "skipped"}
@@ -410,12 +439,12 @@ def report(args, files, kernels):
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--root", type=Path, default=Path("kernels"), help="parent of kernel repositories")
-    p.add_argument("--out", type=Path, default=Path("a5-check-results"))
+    p.add_argument("--out", type=Path, default=Path("a5-representative-results"))
     p.add_argument("--list", action="store_true", help="offline source inventory, no NPU required")
     p.add_argument("--match", default="", help="substring of the relative test file path")
     p.add_argument("-k", "--keyword", help="pytest -k expression")
     p.add_argument("--cases-per-test", type=int, default=0, help="0 runs every pytest parameterization")
-    p.add_argument("--configs", default="", help="comma-separated global configuration IDs, default all retained")
+    p.add_argument("--configs", default="", help="restrict post-merge representatives to these global IDs")
     p.add_argument("--tiling", type=int, default=0, help="fixed index among the original pruned autotune tilings")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--timeout", type=int, default=600, help="seconds per probe or replay")
@@ -440,6 +469,9 @@ def main():
     manifest = args.out / "manifest.json"
     if args.report:
         saved = json.loads(manifest.read_text())
+        if saved["settings"].get("selection") != SELECTION:
+            raise SystemExit("Expected results from a representative sweep.")
+        args.configs = saved["settings"]["configs"]
         return report(args, saved["files"], saved["kernels"])
     if not args.root.is_dir():
         raise SystemExit(f"Cannot find kernels root: {args.root}")
@@ -462,6 +494,7 @@ def main():
         sources.update(str(path.relative_to(args.root)).encode())
         sources.update(path.read_bytes())
     settings = dict(
+        selection=SELECTION,
         root=str(args.root),
         sources=sources.hexdigest(),
         files=files,
