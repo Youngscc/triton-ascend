@@ -94,7 +94,7 @@ class Autotuner(KernelInterface):
                     policy = {}
                 if not isinstance(policy, Mapping):
                     raise TypeError("prune_configs_by['costmodel'] must be a boolean or a mapping")
-                switches = {"enable_ub", "enable_perf"}
+                switches = {"enable_ub", "enable_perf", "enable_static_pruning"}
                 for name in switches & policy.keys():
                     if type(policy[name]) is not bool:
                         raise TypeError(f"costmodel {name} must be a boolean")

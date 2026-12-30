@@ -211,7 +211,9 @@ def _load_tuner(monkeypatch, config_count, failure):
             exc = ValueError("compile")
             if failure != "mixed" or kwargs.get("num_stages") == 2:
                 error = RuntimeError("backend")
-                error.ascend_ub_failure = FAILURE
+                overflow, front, options, *evidence = FAILURE
+                options = {**options, parameters.WORKSPACE: kwargs.get(parameters.WORKSPACE)}
+                error.ascend_ub_failure = (overflow, front, options, *evidence)
                 raise exc from error
             raise exc
         expanded = getattr(tuner, "_in_ub_rescue", False) and (tuner.costmodel_options or {}).get("enable_ub", True)
@@ -229,7 +231,8 @@ def _load_tuner(monkeypatch, config_count, failure):
         tuner.nargs = dict(zip(tuner.arg_names, args))
         return ("one", )
 
-    tuner.__dict__.update(cache={}, arg_names=["input"], _a5_adapter_rescue=True, _user_config_diagnostics=None,
+    tuner.__dict__.update(cache={}, arg_names=["input"], _a5_adapter_rescue=True,
+                          _user_config_diagnostics=None,
                           _compile_failure_cache={}, _compile_failure_cache_lock=threading.Lock(),
                           _get_jit_compile_cache_key=lambda *a, config, **k: config, costmodel_options=None,
                           _inject_grid_num_tiles=noop, generate_key_and_configs=generate, prune_configs=original,
@@ -313,7 +316,8 @@ def test_vector_layout_verification_is_lazy_and_once_per_cv(monkeypatch, routes)
     assert len(calls) == len(set(calls)) == 54
     assert sum(p.static_equivalent for _, p in predictions) == 54 * 114
     calls.clear()
-    monkeypatch.setattr(model, "backend_variants", lambda: iter([{model.STAGES: 2, model.VF: "max-parallel"}]))
+    monkeypatch.setattr(search_space, "backend_variants",
+                        lambda: iter([{model.STAGES: 2, model.VF: "max-parallel"}]))
     assert all(not p.static_equivalent for _, p in model.predict([failure], lower=lower, verify_vector=True))
     assert not calls
 
@@ -384,8 +388,8 @@ def test_lower_ratio_preserves_unscored_and_retries_if_primary_fails(monkeypatch
     tuner, _ = _load_tuner(monkeypatch, 1, "overflow")
     tuner.costmodel_options = {"top_k": 0.5}
     mod = sys.modules["triton.backends.ascend.runtime.costmodel_runtime"]
-    monkeypatch.setattr(model, "cv_variants", lambda: [{model.DYNAMIC: False}])
-    monkeypatch.setattr(model, "backend_variants",
+    monkeypatch.setattr(search_space, "cv_variants", lambda: [{model.DYNAMIC: False}])
+    monkeypatch.setattr(search_space, "backend_variants",
                         lambda: [{model.STAGES: 1, model.PRELOAD: False, model.VF: vf} for vf in model.VF_MODES])
 
     def score(fn, base, named_args, launch, candidates, policy, summary, *, costs=None):
@@ -542,13 +546,36 @@ def test_rescue_only_lowers_once_on_mixed_kernel_and_caches_winner(monkeypatch):
     tuner, calls = _load_tuner(monkeypatch, 2, "overflow")
     original = FAILURE[1].replace("%buf =", "linalg.matmul ins(%x, %y) outs(%z)\\n  %buf =")
     monkeypatch.setitem(globals(), "FAILURE", (FAILURE[0], original, *FAILURE[2:]))
-    monkeypatch.setattr(model, "cv_variants", lambda: [{model.DYNAMIC: False}, {model.DYNAMIC: True}])
+    monkeypatch.setattr(search_space, "cv_variants", lambda: [{model.DYNAMIC: False}, {model.DYNAMIC: True}])
     for _ in range(2):
         assert tuner._run_autotune(0) == "ub-aware-op"
     assert len(calls) == 1 and calls[0]["BLOCK"] == 64
     assert tuple(calls[0][key] for key in model.SLOTS) == (3, 2, 1)
     assert tuner.ub_rescue_stats["adapter_calls"] == tuner.ub_rescue_stats["adapter_route_mismatch"] == 1
     assert tuner.ub_rescue_stats["unknown_alternate_route_mismatch"] == 114
+
+
+def test_rescue_uses_same_inherited_slot_for_model_lowering_and_trials(monkeypatch):
+    tuner, calls = _load_tuner(monkeypatch, 1, "overflow")
+    tuner.fn.pre_run_hooks = ()
+    monkeypatch.setitem(sys.modules, "triton.runtime.jit", SimpleNamespace(JITFunction=type(tuner.fn)))
+    rescue = tuner._run_autotune.__globals__["rescue"]
+    Config = tuner._run_autotune.__globals__["Config"]
+    gm = parameters.GM_SLOTS
+    front = DMA + "\nlinalg.matmul ins(%x, %y) outs(%z)"
+    tuner._ub_failures = {
+        Config({"BLOCK": 64, gm: value}): ((required, 256), front, {**FAILURE[2], model.DYNAMIC: True, gm: value},
+                                           FAILURE[3])
+        for value, required in ((2, 512), (3, 288))
+    }
+    tuner._batch_bench = lambda *args, configs, **kwargs: {config: 1.0 for config in configs}
+    timings = rescue(tuner, (0, ), {})
+    assert tuner.ub_rescue_stats["tilings"] == 1
+    assert len(tuner.ub_rescue_results) == 570
+    assert {opts[gm] for opts in calls if opts[model.DYNAMIC]} == {3}
+    assert {config.kwargs[gm] for config in timings if config.kwargs[model.DYNAMIC]} == {3}
+    for config, row in tuner.ub_rescue_results.items():
+        assert model.cv_key(config.kwargs) == row["cv_key"]
 
 
 @pytest.mark.parametrize("fallback", [False, True])
@@ -709,3 +736,169 @@ def test_unknown_and_overflow_are_never_bench_fallback(monkeypatch):
     assert batches == [["2"], ["3"]]
     assert tuner.ub_rescue_stats["ub_filtered"] == 2
     assert tuner.ub_rescue_stats["ub_eligible"] == 2
+
+
+@pytest.mark.parametrize("compact, layouts, count", [(False, 55, 114), (True, 19, 30)])
+def test_backend_grid_is_reused_within_one_tiling(compact, layouts, count):
+    groups = list(model.candidate_groups(compact=compact))
+    assert len(groups) == layouts and len(groups[0][1]) == count
+    assert all(backends is groups[0][1] for _, backends in groups)
+
+
+def test_a5_compact_grid_is_exactly_the_ub_subset():
+    layouts = list(model.cv_variants(compact=True))
+    modes = list(model.backend_variants(compact=True))
+    assert layouts == [cv for cv in model.cv_variants() if cv.get(model.SLOTS[2], 1) == 1]
+    expected = [
+        {model.AUTO: False, model.STAGES: 1},
+        {model.AUTO: True, model.STAGES: 2},
+        *({model.AUTO: True, model.MODE: tuple(zip(model.LAYERS, slots))}
+          for slots in ((1, 1, 1, 2), (2, 1, 1, 1), (2, 1, 1, 2))),
+    ]
+    assert modes == [
+        {**mb, model.PRELOAD: preload, model.VF: vf}
+        for mb in expected for preload in (False, True) for vf in model.VF_MODES
+    ]
+    assert len(layouts) * len(modes) == 570
+    vector = list(model.backend_variants(compact=True, vector=True))
+    assert vector == modes[:12]
+    assert list(model.backend_variants(compact=True, fold_gm=True)) == modes[:18]
+
+
+def test_compact_grid_never_invents_missing_representatives(monkeypatch):
+    monkeypatch.setattr(search_space, "DYNAMIC_CV", (True, ))
+    monkeypatch.setattr(search_space, "OUTER_MAIN_LOOP", (True, ))
+    monkeypatch.setitem(search_space.SLOT_COUNTS, parameters.GM_SLOTS, (3, 2))
+    monkeypatch.setattr(search_space, "AUTO_STAGES", ((3, True), ))
+    for layer in ("gm", "l1", "l0c"):
+        monkeypatch.setitem(search_space.MODE_COUNTS, layer, (2, ))
+    layouts = model.cv_variants(compact=True, static_only=True, fold_outer=True)
+    assert list(layouts) == list(model.cv_variants())
+    assert list(model.backend_variants(compact=True, vector=True)) == list(model.backend_variants())
+
+    # An explicit mode must survive when the corresponding automatic stage is unavailable.
+    for layer in ("gm", "l1", "l0c"):
+        monkeypatch.setitem(search_space.MODE_COUNTS, layer, (1, ))
+    monkeypatch.setattr(search_space, "AUTO_STAGES", ())
+    assert list(model.backend_variants(compact=True, vector=True)) == list(model.backend_variants())
+
+
+def _module(core):
+    return f"module attributes {{hivm.module_core_type = #hivm.module_core_type<{core}>}} {{\n}}"
+
+
+def test_module_type_uses_only_the_outer_module():
+    from third_party.ascend.costmodel.ub.pruning import module_core_type
+
+    nested = "module {\n  " + _module("AIV") + "\n}"
+    assert module_core_type(nested) is None
+    assert module_core_type('module attributes {hivm.func_core_type = #hivm.func_core_type<AIV>} {}') is None
+    assert module_core_type(_module("MIX") + "hivm.func_core_type = #hivm.func_core_type<AIV>") == "MIX"
+    generic = '"builtin.module"() ({\n}) {hivm.module_core_type = #hivm.module_core_type<AIC>} : () -> ()'
+    assert module_core_type(generic) == "AIC"
+
+
+@pytest.mark.parametrize("core, ops, active, expected", [
+    ("AIV", "", False, 18),  # Missing memory model: keep explicit UB=2.
+    ("MIX", "linalg.matmul", False, 30),
+    ("MIX", "scf.for\nlinalg.matmul", False, 300),
+    ("MIX", '%r:2 = scf.for %i = %lo to %hi step %s {\n  %v = linalg.matmul ins(%a, %b) outs(%c)\n}'
+            ' loc("/tmp/scope.scope.py":1:2)', False, 300),
+    ("MIX", 'scf.for\nlinalg.matmul // scope.scope scf.while scf.for', False, 300),
+    ("MIX", 'scf.for\n%v = arith.constant 0 : i32 loc("linalg.matmul":1:2)', False, 30),
+    ("MIX", '%a, %b = "scf.for"() ({\n  %v = "linalg.matmul"(%x, %y)\n})', False, 300),
+    ("MIX", 'scf.for\n%v = "scope.scope"() ({\n  linalg.matmul\n})', False, 30),
+    ("MIX", "scf.forall\nlinalg.matmul", False, 30),
+    ("MIX", "scf.for\nscf.for\nlinalg.matmul", False, 570),
+    ("MIX", "scf.while\nlinalg.matmul", False, 570),
+    ("MIX", "scf.for %i = %lo to %hi step %s {\n  linalg.matmul\n} {ssbuffer.outer_main_loop}", False, 570),
+    ("MIX", "scf.for\nscope.scope\nlinalg.matmul", False, 30),
+    ("MIX", "scf.for\nlinalg.matmul", True, 570),
+    ("AIC", "linalg.matmul", False, 30),
+    ("AIC", "scf.for\nlinalg.matmul", False, 300),
+    ("AIC", "scf.for\nscf.for\nlinalg.matmul", False, 570),
+    ("UNKNOWN", "", False, 570),
+])
+def test_compact_layouts_before_ub_prediction(core, ops, active, expected):
+    opts = {model.DYNAMIC: active, model.PRELOAD: False}
+    ir = f'func.func @f() attributes {{mix_mode = "mix"}} {{\n  {ops}\n}}'
+    f = model.Failure(300, 256, ir, opts, _module(core))
+    rows = [v for v, _ in model.predict([f], compact=True)]
+    assert len(rows) == expected
+    assert len({tuple(v.items()) for v in rows}) == expected
+    assert {v[model.PRELOAD] for v in rows} == {True, False}
+    assert {v[model.VF] for v in rows} == set(model.VF_MODES)
+    if expected <= 30:
+        assert not any(v[model.DYNAMIC] for v in rows)
+    if expected == 300:
+        assert not any(v.get(model.OUTER) for v in rows)
+
+
+def test_static_workspace_and_core_evidence_gate_gm_pruning():
+    from third_party.ascend.costmodel.ub.parameters import WORKSPACE
+
+    def count(core, *, plan="", early=None, workspace=None):
+        options = {model.DYNAMIC: False, WORKSPACE: workspace}
+        f = model.Failure(300, 256, "func.func @f() {}", options, _module(core) + plan, before_vf=early)
+        return len(list(model.predict([f], compact=True)))
+
+    assert count("AIV", workspace=1) == 30
+    assert count("AIV", workspace=2) == 18
+    assert count("AIV", plan="hivm.part_of_mix") == 30
+    assert count("AIC", early=_module("AIC")) == 18
+    assert count("AIC", early=_module("MIX")) == 30
+    assert count("AIC") == 30
+
+
+def _aiv_failure(*, cube_storage=False):
+    vector = DMA.replace(") {", ') attributes {mix_mode = "aiv"} {')
+    core = "hivm.module_core_type = #hivm.module_core_type<AIV>"
+    header = DEVICE.replace("module attributes {", "module attributes {" + core + ", ")
+    pure = "\n".join(line for line in vector.splitlines() if "cbuf" not in line)
+    return (512, 256), pure, FAILURE[2], header + (vector if cube_storage else pure) + "}"
+
+
+def test_standalone_aiv_merges_only_with_positive_model_evidence():
+    def count(cube_storage=False, copies=1):
+        overflow, *evidence = _aiv_failure(cube_storage=cube_storage)
+        failure = model.Failure(*overflow, *evidence)
+        return len(list(model.predict([failure] * copies, compact=True)))
+
+    assert count() == 12
+    assert count(cube_storage=True) == 18
+    assert count(copies=2) == 570
+
+
+def test_config_ir_override_retains_full_grid(monkeypatch):
+    tuner, _ = _load_tuner(monkeypatch, 1, "overflow")
+    tuner.fn.pre_run_hooks = ()
+    monkeypatch.setitem(sys.modules, "triton.runtime.jit", SimpleNamespace(JITFunction=type(tuner.fn)))
+    config = tuner._run_autotune.__globals__["Config"]({"BLOCK": 64}, ir_override="custom.mlir")
+    tuner._ub_failures = {config: _aiv_failure()}
+    tuner._batch_bench = lambda *args, configs, **kwargs: {config: 1.0 for config in configs}
+    tuner._run_autotune.__globals__["rescue"](tuner, (0, ), {})
+    assert tuner.ub_rescue_stats["candidates"] == 6270
+
+
+@pytest.mark.parametrize("launch, failure, policy, expected", [
+    ({}, FAILURE, {}, 570),
+    ({}, _aiv_failure(), {}, 12),
+    ({"set_workspace_multibuffer": 1}, _aiv_failure(), {}, 30),
+    ({"ir_override": "custom.mlir"}, FAILURE, {}, 6270),
+    ({}, (FAILURE[0], DMA + "scope.scope {hivm.preload_num = 1}", *FAILURE[2:]), {}, 6270),
+    ({}, FAILURE, {"enable_static_pruning": False}, 6270),
+    ({}, FAILURE, {"enable_perf": False}, 570),
+    ({}, FAILURE, {"top_k": 1.0}, 570),
+    ({}, _aiv_failure(), {"enable_perf": False, "top_k": 0.5}, 12),
+    ({}, _aiv_failure(), {"enable_static_pruning": False, "enable_perf": False}, 6270),
+])
+def test_static_pruning_in_default_rescue(monkeypatch, launch, failure, policy, expected):
+    tuner, _ = _load_tuner(monkeypatch, 1, "overflow")
+    tuner.fn.pre_run_hooks = ()
+    monkeypatch.setitem(sys.modules, "triton.runtime.jit", SimpleNamespace(JITFunction=type(tuner.fn)))
+    monkeypatch.setitem(globals(), "FAILURE", failure)
+    tuner.costmodel_options = policy
+    assert tuner._run_autotune(0, **launch) == "ub-aware-op"
+    assert tuner.ub_rescue_stats["candidates"] == expected
+    assert tuner.ub_rescue_stats["score_calls"] == int(policy.get("enable_perf", True))
+    assert tuner.ub_rescue_stats["retained"] == tuner.ub_rescue_stats["ub_eligible"]

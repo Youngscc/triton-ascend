@@ -142,9 +142,7 @@ def rescue(tuner, args, kwargs):
     # A tiling can have several original compiler settings. Rank it by its
     # smallest observed excess. Stable ties preserve the original ordering.
     def excess(group):
-        return min((f.required - f.capacity
-                    for f in group[1]
-                    if f.required is not None and f.capacity and f.required > f.capacity), default=math.inf)
+        return min(f.overflow_bytes for f in group[1])
 
     for group_id, group in enumerate(sorted(groups.items(), key=excess)):
         base, failures = group
@@ -220,13 +218,19 @@ def _run_tiling(tuner, args, launch, base, failures, group_id, adapter, summary)
 
     def projections():
         if not use_ub:
-            for cv in adapter.cv_variants():
-                for back in adapter.backend_variants():
+            for cv, backends in adapter.candidate_groups():
+                for back in backends:
                     yield {**cv, **back}, None
             return
         with ExitStack() as stack:
             seed["stack"] = stack
-            yield from adapter.predict(failures, lower=lower, verify_vector=_can_share_vector(tuner, base, adapter))
+            share = _can_share_vector(tuner, base, adapter)
+            # A custom input can already contain preload marks, even with
+            # preload disabled. Keep the full grid for those inputs.
+            compact = (share and policy.get("enable_static_pruning", True)
+                       and not launch.get("ir_override") and not base.all_kwargs().get("ir_override")
+                       and not any("hivm.preload_num" in f.ir for f in failures))
+            yield from adapter.predict(failures, lower=lower, verify_vector=share, compact=compact)
         summary["ttir_cache_hits"] += seed.get("hits", 0)
 
     rows = projections()

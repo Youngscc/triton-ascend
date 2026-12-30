@@ -1262,7 +1262,7 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
                     key: metadata.get(key, getattr(opt, key, None))
                     for key in ("enable_dynamic_cv_pipeline", "enable_outer_main_loop", "buf_slot_num_of_veccore",
                                 "buf_slot_num_of_crosscore", "buf_slot_num_of_gm", "num_stages", "multibuffer",
-                                "multibuffer_mode", "enable_preload", "vf_fusion_mode")
+                                "multibuffer_mode", "enable_preload", "vf_fusion_mode", "set_workspace_multibuffer")
                 }
                 if effective["vf_fusion_mode"] is None:
                     effective["vf_fusion_mode"] = getattr(opt, "vf_fusion_mode", None)

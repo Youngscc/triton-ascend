@@ -100,8 +100,10 @@ def test_default_rescue_policy_only_on_a5(tuning, arch, enabled):
     key = tuning.generate_key_and_configs(tuner, SimpleNamespace(dtype="float32"))
     assert tuner._a5_adapter_rescue == enabled
     if enabled:
-        assert tuner.costmodel_options == {"enable_ub": True, "enable_perf": True, "top_k": 1.0}
-        assert key[-1] == ("a5_adapter_rescue", (arch, "ub-first-v3"))
+        assert tuner.costmodel_options == {
+            "enable_ub": True, "enable_perf": True, "enable_static_pruning": True, "top_k": 1.0
+        }
+        assert key[-1] == ("a5_adapter_rescue", (arch, "ub-static-v2"))
     else:
         assert tuner.costmodel_options is None
 
@@ -281,6 +283,16 @@ def _auto_tuner(tuning, hints=None, user_configs=(), generated_configs=()):
     return tuner
 
 
+def test_static_pruning_has_separate_cache_key(tuning):
+    tuner = _auto_tuner(tuning, user_configs=(tuning.Config({"BLOCK": 32}), ))
+    arg = SimpleNamespace(dtype="float32")
+    compact = tuning.generate_key_and_configs(tuner, arg)
+    tuner.costmodel_options = {"top_k": 1.0}
+    assert tuning.generate_key_and_configs(tuner, arg) == compact
+    tuner.costmodel_options = {"enable_static_pruning": False}
+    assert tuning.generate_key_and_configs(tuner, arg) != compact
+
+
 def test_costmodel_experiments_have_separate_autotune_keys(tuning):
     tuner = _auto_tuner(tuning, user_configs=(tuning.Config({"BLOCK": 32}), ))
     keys = set()
@@ -358,7 +370,7 @@ def test_a5_preserves_early_pruning_and_perf_without_pcb_before_failure(tuning, 
 
 
 def test_all_costmodel_modes_use_original_a5_pool_before_failure(tuning, monkeypatch):
-    for policy in [False] + [{"enable_ub": ub, "enable_perf": perf}
+    for policy in [False, {"enable_static_pruning": False}] + [{"enable_ub": ub, "enable_perf": perf}
                              for ub, perf in itertools.product((False, True), repeat=2)]:
         tuner, _, calls = _costmodel_tuner(tuning, monkeypatch, "Ascend950PR", {"costmodel": policy})
         assert tuner.prune_configs({}) == tuner.configs
@@ -389,7 +401,7 @@ def test_user_perf_model_sees_originals_before_any_ub_failure(tuning, monkeypatc
     assert seen == [(32, 3), (64, 3)] and not calls
 
 
-@pytest.mark.parametrize("key", ["enable_ub", "enable_perf"])
+@pytest.mark.parametrize("key", ["enable_ub", "enable_perf", "enable_static_pruning"])
 def test_costmodel_switches_require_booleans(tuning, monkeypatch, key):
     with pytest.raises(TypeError, match=key):
         _costmodel_tuner(tuning, monkeypatch, "Ascend950PR", {"costmodel": {key: 1}})

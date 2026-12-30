@@ -1,7 +1,7 @@
 """Single-feature regressions for TTAdapter UB. No compiler or device required."""
 import pytest
 
-from third_party.ascend.costmodel.ub import adapter as a
+from third_party.ascend.costmodel.ub import adapter as a, search_space
 
 pytestmark = pytest.mark.backend("none")
 
@@ -91,8 +91,9 @@ return %result : tensor<16xf32>"""
 
 def test_missing_preplan_never_uses_adapter_or_required_bytes(monkeypatch):
     variants = [{a.DYNAMIC: state} for state in (False, True)]
-    monkeypatch.setattr(a, "cv_variants", lambda: variants)
-    monkeypatch.setattr(a, "backend_variants", lambda: [{a.STAGES: 1, a.PRELOAD: p} for p in (False, True)])
+    monkeypatch.setattr(search_space, "cv_variants", lambda: variants)
+    monkeypatch.setattr(search_space, "backend_variants",
+                        lambda: [{a.STAGES: 1, a.PRELOAD: p} for p in (False, True)])
     base = a.Failure(200, 160, DMA, {a.DYNAMIC: False, a.STAGES: 1, a.PRELOAD: False})
     rows = list(a.predict([base]))
     assert len(rows) == 4 and all(p.peak is None and p.reason == "missing_local_snapshot" for _, p in rows)

@@ -2164,10 +2164,11 @@ class AutoTilingTuner(Autotuner):
         target = triton.runtime.driver.active.get_current_target()
         self._a5_adapter_rescue = target.backend == "npu" and target.arch.startswith(("Ascend950", "Ascend910_95"))
         if self._a5_adapter_rescue:
-            policy = {"enable_ub": True, "enable_perf": True, "top_k": 1.0, **(self.costmodel_options or {})}
+            policy = {"enable_ub": True, "enable_perf": True, "enable_static_pruning": True, "top_k": 1.0,
+                      **(self.costmodel_options or {})}
             self.costmodel_options = policy
             key.append(("costmodel", tuple(sorted((name, repr(value)) for name, value in policy.items()))))
-            key.append(("a5_adapter_rescue", (target.arch, "ub-first-v3")))
+            key.append(("a5_adapter_rescue", (target.arch, "ub-static-v2")))
 
         key = tuple(key)
         if key not in self.cache:
@@ -3119,9 +3120,11 @@ def autotune(configs, key, prune_configs_by=None, reset_to_zero=None, restore_va
     :type key: list[str]
     :param prune_configs_by: a dict of functions that are used to prune configs, fields:
         'perf_model': performance model used to predicate running time with different configs, returns running time
-        'costmodel': Ascend policy with independent enable_ub and enable_perf switches.
-            Both models default to on for A5 rescue. Float top_k=1.0 keeps every UB-eligible candidate.
-            Automatic UB rescue follows confirmed overflow of the original pool.
+        'costmodel': A5 rescue runs after confirmed overflow of the original pool.
+            enable_ub, enable_static_pruning and enable_perf default to True. Set
+            enable_static_pruning=False to model the full grid. Disabling UB modeling
+            bypasses both static and capacity pruning. top_k controls the performance
+            shortlist only. Float 1.0 retains every UB-eligible candidate.
         'top_k': number of configs to bench
         'early_config_prune'(optional): a function used to do early prune (eg, num_stages). It takes configs:List[Config] as its input, and returns pruned configs.
     :param reset_to_zero: a list of argument names whose value will be reset to zero before evaluating any configs.

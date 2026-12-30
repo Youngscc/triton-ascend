@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from third_party.ascend.costmodel.ub import adapter as a
-from third_party.ascend.costmodel.ub import dual_ir as du, preplan, replay, subblock
+from third_party.ascend.costmodel.ub import dual_ir as du, preplan, replay, search_space, subblock
 from third_party.ascend.costmodel.ub.dual_ir import Baselines
 
 pytestmark = pytest.mark.backend("none")
@@ -236,6 +236,63 @@ def test_one_lower_per_missing_cv_layout_and_no_delta():
     assert model.forecast(CV221).peak == 256
     assert model.forecast({**CV221, a.SLOTS[2]: 3}).peak == 256
     assert model.forecast({**CV221, a.OUTER: True}).peak == 256
+
+
+@pytest.mark.parametrize("gm", [None, 1, 2, 3])
+def test_compact_layouts_preserve_actual_baseline_gm(gm):
+    original = failure(DYNAMIC_BODY, {**CV221, a.SLOTS[2]: gm}, PIPELINED)
+    calls = []
+    rows = list(a.predict([original], compact=True, lower=calls.append))
+    requested = [a.cv_key(cv) for cv in a.cv_variants() if not cv[a.DYNAMIC] or cv[a.SLOTS[2]] == (gm or 1)]
+    key = a.cv_key(original.options)
+    assert len(rows) == 570
+    assert list(dict.fromkeys(a.cv_key(opts) for opts, _ in rows)) == requested
+    assert [a.cv_key(opts) for opts in calls] == [cv for cv in requested if cv != key]
+    # Even when every alternate lowering fails, the captured layout is usable.
+    exact = [p for opts, p in rows if a.cv_key(opts) == key]
+    assert len(exact) == 30 and all(p.peak is not None for p in exact)
+    assert any(p.reason == "absolute_baseline" and p.peak == 192 for p in exact)
+    assert all(p.peak is None for opts, p in rows if a.cv_key(opts) != key)
+
+
+@pytest.mark.parametrize("required, expected", [
+    ((300, 200), 3),  # The second baseline has the smaller overflow.
+    ((200, 300), 2),
+    ((200, 200), 2),  # Ties preserve the original order.
+    ((None, 300), 3),
+    ((192, 300), 3),  # A non-overflow is not a rescue baseline.
+])
+def test_compact_layouts_inherit_one_gm_from_smallest_overflow(required, expected):
+    originals = [
+        replace(failure(DYNAMIC_BODY, {**CV221, a.SLOTS[2]: gm}, PIPELINED), required=size)
+        for gm, size in zip((2, 3), required)
+    ]
+    calls = []
+    rows = list(a.predict(originals, compact=True, lower=calls.append))
+    assert len(rows) == 570
+    assert {opts.get(a.SLOTS[2]) for opts, _ in rows if opts[a.DYNAMIC]} == {expected}
+    assert all(a.SLOTS[2] not in opts for opts, _ in rows if not opts[a.DYNAMIC])
+    assert {opts[a.SLOTS[2]] for opts in calls if opts[a.DYNAMIC]} == {expected}
+    assert sum(p.peak is not None for _, p in rows) == 30
+    assert {p.source for _, p in rows if p.peak is not None} == {(2, 3).index(expected)}
+
+
+def test_inherited_slot_skips_smallest_overflow_without_a_model():
+    usable = failure(DYNAMIC_BODY, {**CV221, a.SLOTS[2]: 2}, PIPELINED)
+    missing = replace(usable, required=usable.capacity + 8, options={**CV221, a.SLOTS[2]: 3}, preplan=None)
+    rows = list(a.predict([missing, usable], compact=True, lower=lambda _: None))
+    assert {opts[a.SLOTS[2]] for opts, _ in rows if opts[a.DYNAMIC]} == {2}
+    eligible = [p for _, p in rows if p.peak is not None and p.peak <= usable.capacity]
+    assert len(eligible) == 30 and all(p.source == 1 for p in eligible)
+
+
+def test_inherited_slots_are_independent_of_full_search_domain(monkeypatch):
+    original = failure(DYNAMIC_BODY, {**CV221, a.SLOTS[2]: 3}, PIPELINED)
+    monkeypatch.setitem(search_space.SLOT_COUNTS, a.SLOTS[2], (2, 1))
+    rows = list(a.predict([original], compact=True, lower=lambda _: None))
+    assert {opts[a.SLOTS[2]] for opts, _ in rows if opts[a.DYNAMIC]} == {3}
+    assert sum(p.peak is not None for _, p in rows) == 30
+    assert {cv[a.SLOTS[2]] for cv in a.cv_variants() if cv[a.DYNAMIC]} == {1, 2}
 
 
 def test_exact_layout_not_requested_slots_and_isolated_errors():

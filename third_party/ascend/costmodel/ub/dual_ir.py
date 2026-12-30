@@ -1095,6 +1095,8 @@ class _Baseline:
             raise UnsupportedModelError("missing_ub_objects")
         if not self.front.mixed and self.key[0][0] and any(scope.groups for scope in self.scopes):
             self.front.mixed = True
+        self.vector_only = (len(self.scopes) == 1 and self.scopes[0].standalone_vector and not self.front.mixed
+                            and not re.search(r"nd2nz|fixpipe|address_space<(?:cbuf|l1|l0c)>", failure.preplan, re.I))
         self.plans = {}
         self.pressure = {}
 

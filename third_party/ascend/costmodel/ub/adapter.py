@@ -9,12 +9,13 @@ from functools import lru_cache
 
 from .parameters import (AUTO, DYNAMIC, FIELDS, LAYERS, MODE, OUTER, PRELOAD, SLOTS, STAGES, VF,
                          VF_REFERENCE, adapter_parameters, cv_key, vf_mode)
-from .search_space import VF_MODES, backend_variants, cv_variants
+from .search_space import VF_MODES, backend_variants, candidate_groups, cv_variants
 
 # Keep the adapter API used by the runtime and offline matrix tools.
 __all__ = [
     "AdapterModel", "Buffer", "Failure", "predict", "tiling_options", "cv_key", "cv_variants", "backend_variants",
-    "ALIGNMENT", "AUTO", "DYNAMIC", "FIELDS", "LAYERS", "MODE", "OUTER", "PRELOAD", "SLOTS", "STAGES", "VF", "VF_MODES",
+    "candidate_groups", "ALIGNMENT", "AUTO", "DYNAMIC", "FIELDS", "LAYERS", "MODE", "OUTER", "PRELOAD", "SLOTS",
+    "STAGES", "VF", "VF_MODES",
 ]
 
 ALIGNMENT = 32
@@ -35,6 +36,13 @@ class Failure:
     target: str | None = None
     before_vf: str | None = None
     optimizer: str | None = None
+
+    @property
+    def overflow_bytes(self):
+        """Rank only measured positive overflows, preserving input order on ties."""
+        if self.required is not None and self.capacity and self.required > self.capacity > 0:
+            return self.required - self.capacity
+        return math.inf
 
 
 @dataclass
@@ -376,7 +384,7 @@ class AdapterModel:
         return peak + reserved or None
 
 
-def predict(failures, *, lower=None, verify_vector=False):
+def predict(failures, *, lower=None, verify_vector=False, compact=False):
     """Lower each missing CV layout once per tiling, then share it across backend requests."""
     from .dual_ir import Baselines
     failures = tuple(failures)
@@ -385,16 +393,13 @@ def predict(failures, *, lower=None, verify_vector=False):
     if any(f.before_vf and f.optimizer for f in failures):
         from .vf_partition import RescuePartitions
         vf = RescuePartitions(failures, baselines)
-    layouts = cv_variants()
     check_revert = (verify_vector and lower is not None and len(failures) == 1
                     and baselines.can_verify_vector_revert())
-    if check_revert:
-        # A safe static prediction in the original VF mode must precede any vector revert checks.
-        layouts = sorted(layouts, key=lambda cv: cv[DYNAMIC])
+    # A safe static prediction must precede any vector revert checks.
     static_viable = False
-    for cv in layouts:
+    for cv, backends in candidate_groups(failures, baselines, compact=compact, static_first=check_revert):
         equivalent = static_viable and cv[DYNAMIC] and baselines.verify_vector_revert(cv_key(cv), lower)
-        for backend in backend_variants():
+        for backend in backends:
             values = {**cv, **backend}
             request = {**backend, DYNAMIC: False} if equivalent else values
             prediction = baselines.forecast(request)
