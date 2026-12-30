@@ -6,10 +6,10 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 
 from . import preplan, subblock
-from .adapter import AdapterModel, _SHAPE, cv_key
+from .adapter import AdapterModel, _SHAPE
 from .memory_planner import plan_lite
 from .model_types import LifeInterval, MemoryEntry, UnsupportedModelError
-from .parameters import AUTO, DYNAMIC, MODE, OUTER, PRELOAD, SLOTS, STAGES, VF
+from .parameters import DYNAMIC, OUTER, SLOTS, VF_REFERENCE, backend_options, model_key as _key
 
 
 @dataclass(frozen=True)
@@ -22,13 +22,6 @@ class Forecast:
     vf_seconds: float = 0.0
     vf_status: str = ""
     static_equivalent: bool = False
-
-
-def _key(options):
-    mode = dict(options.get(MODE) or ())
-    enabled = options.get(AUTO) is not False and options.get(STAGES) != 1
-    ub = mode.get("ub", 2 if enabled else 1)
-    return cv_key(options), ub, options.get(PRELOAD) is not False, options.get(VF) or "max-parallel"
 
 
 def _location(line, locations):
@@ -167,7 +160,7 @@ class _Front:
 
 def opposite_options(source):
     """Validate a legacy single-layout replay manifest only."""
-    options = {k: source[k] for k in (STAGES, AUTO, MODE, PRELOAD, VF) if source.get(k) is not None}
+    options = backend_options(source)
     if source.get(DYNAMIC):
         return {**options, DYNAMIC: False}
     return {**options, DYNAMIC: True, **dict(zip(SLOTS, (2, 2, 1))), OUTER: False}
@@ -899,8 +892,8 @@ class _Scope:
         # In this regbase pipeline AllOp bypasses the fusion pass. It does
         # not mean two existing VFs may be merged indiscriminately.
         reserve_vf = False
-        if fuse and (vf != "ub-aware-op" or old_vf != "max-parallel" or not self.hidden or self.unresolved_vf):
-            if (not schedule or schedule.vf_reserve is None or old_vf != "max-parallel"
+        if fuse and (vf != "ub-aware-op" or old_vf != VF_REFERENCE or not self.hidden or self.unresolved_vf):
+            if (not schedule or schedule.vf_reserve is None or old_vf != VF_REFERENCE
                     or vf not in ("ub-aware-op", "all-op")):
                 raise UnsupportedModelError("vf_partition_unknown")
             reserve_vf = True
@@ -1449,15 +1442,18 @@ class Baselines:
         self.layouts = {}
         self.schedules = {}
 
-    def verify_vector_revert(self, cv, lower):
+    def can_verify_vector_revert(self):
         if len(self.models) != 1 or self.models[0].key[0] != (False, ):
             return False
-        model = self.models[0]
-        if len(model.scopes) != 1 or not model.scopes[0].standalone_vector:
+        scopes = self.models[0].scopes
+        return len(scopes) == 1 and scopes[0].standalone_vector
+
+    def verify_vector_revert(self, cv, lower):
+        if not self.can_verify_vector_revert():
             return False
-        opts = {k: self.source[k] for k in (STAGES, AUTO, MODE, PRELOAD, VF) if self.source.get(k) is not None}
+        opts = backend_options(self.source)
         opts.update(zip((DYNAMIC, *SLOTS, OUTER), cv))
-        return _vector_revert_matches(model.ir, lower(opts), cv)
+        return _vector_revert_matches(self.models[0].ir, lower(opts), cv)
 
     def _prepare(self, cv):
         if cv in self.layouts:
@@ -1465,7 +1461,7 @@ class Baselines:
         if cv in self.originals:
             result = (self.originals[cv], None)
         else:
-            opts = {k: self.source[k] for k in (STAGES, AUTO, MODE, PRELOAD, VF) if self.source.get(k) is not None}
+            opts = backend_options(self.source)
             opts[DYNAMIC] = cv[0]
             if cv[0]:
                 opts.update(zip((*SLOTS, OUTER), cv[1:]))

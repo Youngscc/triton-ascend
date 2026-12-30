@@ -1,7 +1,10 @@
 """A5 compiler fields and effective-option diagnostics."""
 
 DYNAMIC = "enable_dynamic_cv_pipeline"
-SLOTS = ("buf_slot_num_of_veccore", "buf_slot_num_of_crosscore", "buf_slot_num_of_gm")
+VEC_SLOTS = "buf_slot_num_of_veccore"
+CROSS_SLOTS = "buf_slot_num_of_crosscore"
+GM_SLOTS = "buf_slot_num_of_gm"
+SLOTS = (VEC_SLOTS, CROSS_SLOTS, GM_SLOTS)
 OUTER = "enable_outer_main_loop"
 PRELOAD = "enable_preload"
 BALANCE = "enable_hivm_auto_cv_balance"
@@ -33,6 +36,51 @@ FLAGS = {
     SIDE: "--limit-auto-multi-buffer-buffer",
 }
 
+# Missing options have the same meaning regardless of the rescue search space.
+DEFAULT_SLOTS = {VEC_SLOTS: 3, CROSS_SLOTS: 2, GM_SLOTS: 1}
+DEFAULT_UB_COPIES = 2
+DEFAULT_VF = "max-parallel"
+
+# The replay algorithm requires this source partition even if the default changes.
+VF_REFERENCE = "max-parallel"
+
+
+def cv_key(options):
+    """Identify a captured layout. Only an explicit DynamicCV flag selects the dynamic route."""
+    if not options.get(DYNAMIC):
+        return (False, )
+    return (True, *(options.get(k) or DEFAULT_SLOTS[k] for k in SLOTS), bool(options.get(OUTER)))
+
+
+def backend_options(options):
+    """Carry the original backend options into a lowering for another CV layout."""
+    return {k: options[k] for k in (STAGES, AUTO, MODE, PRELOAD, VF) if options.get(k) is not None}
+
+
+def vf_mode(options):
+    return options.get(VF) or DEFAULT_VF
+
+
+def _model_parameters(options, *, ttadapter):
+    enabled = options.get(AUTO) is not False and options.get(STAGES) != 1
+    copies = DEFAULT_UB_COPIES if enabled else 1
+    preload = options.get(PRELOAD) is not False
+    # Dual IR retains explicit UB counts and the preload request in its key.
+    # TTAdapter estimates only active copies and static preload.
+    if enabled or not ttadapter:
+        copies = dict(options.get(MODE) or ()).get("ub", copies)
+    if ttadapter and options.get(DYNAMIC):
+        preload = False
+    return copies, preload, vf_mode(options)
+
+
+def model_key(options):
+    return cv_key(options), *_model_parameters(options, ttadapter=False)
+
+
+def adapter_parameters(options):
+    return _model_parameters(options, ttadapter=True)
+
 
 def normalized_mode(value):
     pairs = list(value.items()) if isinstance(value, dict) else list(value)
@@ -61,7 +109,7 @@ def resolve_a5_options(options, *, dynamic_applied=None, internal_merge=None):
             }
         }
     active = bool(dynamic_applied)
-    slots = tuple(opt.get(k, default) for k, default in zip(SLOTS, (3, 2, 1))) if active else ()
+    slots = tuple(opt.get(k, DEFAULT_SLOTS[k]) for k in SLOTS) if active else ()
     if any(type(s) is not int or s < 1 for s in slots):
         raise ValueError("invalid DynamicCV slot count")
     ignored = set(INACTIVE).intersection(opt)
@@ -81,7 +129,7 @@ def resolve_a5_options(options, *, dynamic_applied=None, internal_merge=None):
     else:
         # TA's register-based command builder supplies no-limit for L0C.
         mode = dict(gm=1 if opt.get(LOCAL) else max(1, workspace), l1=2, l0c=1 if opt.get(CUBE) == "no-l0c" else 2,
-                    ub=2)
+                    ub=DEFAULT_UB_COPIES)
     # Legacy side gating only affects MIX. Preserve both hypotheses for unknown core type.
     mixed = mode.copy()
     if MODE not in opt and opt.get(SIDE) == "only-cube":
@@ -91,7 +139,7 @@ def resolve_a5_options(options, *, dynamic_applied=None, internal_merge=None):
     mode["gm"] = 1
     if not auto:
         mixed = mode = dict.fromkeys(LAYERS, 1)
-    vf = opt.get(VF, "max-parallel")
+    vf = opt.get(VF, DEFAULT_VF)
     return {
         "requested": opt,
         "dynamic": active,

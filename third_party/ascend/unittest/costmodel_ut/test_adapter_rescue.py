@@ -12,12 +12,14 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from itertools import product
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
 
 from third_party.ascend.costmodel.ub import adapter as model
+from third_party.ascend.costmodel.ub import dual_ir, parameters, search_space
 
 pytestmark = pytest.mark.backend("none")
 ROOT = Path(__file__).resolve().parents[4]
@@ -56,6 +58,61 @@ def test_three_feature_matrix():
     assert model.tiling_options({"BLOCK": 32, model.STAGES: 3, model.OUTER: True, model.VF: "all-op"}) == {"BLOCK": 32}
 
 
+def test_default_candidate_order():
+    cv = [(False, )] + [(True, *slots, outer) for slots in product((1, 2, 3), repeat=3) for outer in (False, True)]
+    assert [model.cv_key(opts) for opts in model.cv_variants()] == cv
+
+    modes = [{model.STAGES: n, model.AUTO: n != 1} for n in (1, 2, 3)]
+    modes.extend({model.MODE: tuple(zip(("gm", "l1", "l0c", "ub"), counts)), model.AUTO: True}
+                 for counts in product((1, 2), repeat=4))
+    vf_modes = ("max-parallel", "ub-aware-op", "all-op")
+    assert list(model.backend_variants()) == [
+        {**mode, model.PRELOAD: preload, model.VF: vf} for mode, preload, vf in product(modes, (False, True), vf_modes)
+    ]
+
+
+def test_search_domains_do_not_reinterpret_captured_options(monkeypatch):
+    monkeypatch.setattr(search_space, "VF_MODES", ("all-op", "ub-aware-op"))
+    monkeypatch.setattr(search_space, "PRELOAD_VALUES", (False, ))
+    monkeypatch.setitem(search_space.SLOT_COUNTS, parameters.GM_SLOTS, (2, ))
+    monkeypatch.setitem(search_space.MODE_COUNTS, "ub", (1, ))
+    assert len(list(model.cv_variants())) == 1 + 3 * 3 * 1 * 2
+    variants = list(model.backend_variants())
+    assert len(variants) == (3 + 2**3) * 2
+    assert [v[model.VF] for v in variants[:2]] == ["all-op", "ub-aware-op"]
+    assert all(not v[model.PRELOAD] for v in variants)
+
+    captured = {model.DYNAMIC: True, model.VF: None}
+    assert dual_ir._key(captured) == ((True, 3, 2, 1, False), 2, True, "max-parallel")
+    assert parameters.adapter_parameters(captured) == (2, False, "max-parallel")
+    assert parameters.resolve_a5_options(captured, dynamic_applied=True)["vf"] == "max-parallel"
+    assert model.cv_key({**captured, parameters.GM_SLOTS: 3}) == (True, 3, 2, 3, False)
+
+
+def test_explicit_ub_count_in_dual_ir_and_ttadapter():
+    options = {model.MODE: dict(gm=1, l1=1, l0c=1, ub=3), model.PRELOAD: True, model.VF: "ub-aware-op"}
+    disabled = {**options, model.AUTO: False}
+    assert dual_ir._key(disabled) == ((False, ), 3, True, "ub-aware-op")
+    assert parameters.adapter_parameters(disabled) == (1, True, "ub-aware-op")
+
+    dynamic = {**options, model.DYNAMIC: True}
+    assert dual_ir._key(dynamic) == ((True, 3, 2, 1, False), 3, True, "ub-aware-op")
+    assert parameters.adapter_parameters(dynamic) == (3, False, "ub-aware-op")
+
+
+def test_alternate_layout_keeps_backend_options_outside_search(monkeypatch):
+    monkeypatch.setattr(search_space, "DYNAMIC_CV", (True, ))
+    monkeypatch.setattr(search_space, "AUTO_STAGES", ((1, False), ))
+    monkeypatch.setattr(search_space, "VF_MODES", ("all-op", ))
+    backend = {model.STAGES: 3, model.AUTO: True, model.VF: "max-parallel", model.PRELOAD: True}
+    mixed = DMA + "\nlinalg.matmul ins(%x, %y) outs(%z)"
+    base = model.Failure(512, 256, mixed, {**backend, model.DYNAMIC: False}, DEVICE + MARKED + "}")
+    calls = []
+    candidate, _ = next(model.predict([base], lower=calls.append))
+    assert candidate[model.STAGES] == 1 and candidate[model.VF] == "all-op"
+    assert calls == [{**backend, **next(model.cv_variants())}]
+
+
 def test_dma_aliases_copies_preload_and_dynamic_unknown():
     prepared = model.AdapterModel(DMA)
     assert prepared.peak({model.STAGES: 1, model.PRELOAD: False}) == 256
@@ -73,7 +130,9 @@ def test_vf_single_use_fanout_and_escape():
     return %third : tensor<64xf32>
     """
     prepared = model.AdapterModel(vector)
-    assert [prepared.peak({model.VF: mode}) for mode in model.VF_MODES] == [512, 256, 768]
+    assert prepared.peak({model.VF: "max-parallel"}) == 512
+    assert prepared.peak({model.VF: "ub-aware-op"}) == 256
+    assert prepared.peak({model.VF: "all-op"}) == 768
 
 
 def test_original_pair_only_no_calibration():
@@ -227,22 +286,45 @@ def test_parallel_submission_and_negative_cache(monkeypatch):
     assert not calls
 
 
-def test_vector_layout_verification_is_lazy_and_once_per_cv(monkeypatch):
-    from third_party.ascend.costmodel.ub import dual_ir
+def _vector_failure():
+    static = "module attributes {target} {\n" + DMA + "}"
+    preplan = (DEVICE + MARKED + "}").replace(") {", ') attributes {mix_mode = "aiv"} {')
+    return model.Failure(512, 256, static, FAILURE[2], preplan)
+
+
+@pytest.mark.parametrize("routes", [(False, True), (True, False)])
+def test_vector_layout_verification_is_lazy_and_once_per_cv(monkeypatch, routes):
+    monkeypatch.setattr(search_space, "DYNAMIC_CV", routes)
+    assert next(model.cv_variants())[model.DYNAMIC] == routes[0]
+    failure = _vector_failure()
     calls = []
 
-    def verify(self, cv, lower):
+    def lower(options):
+        cv = model.cv_key(options)
         calls.append(cv)
-        return True
+        _, vec, cross, gm, _ = cv
+        attrs = (f", ssbuffer.insertionOptimization, ssbuffer.inter_core_buf_count = {cross} : i32"
+                 f", ssbuffer.intra_buf_count = {vec} : i32, ssbuffer.load_store_buf_count = {gm} : i32")
+        return failure.ir.replace("target", "target" + attrs), False
 
-    monkeypatch.setattr(dual_ir.Baselines, "verify_vector_revert", verify)
-    failure = model.Failure(512, 256, *FAILURE[1:])
-    predictions = list(model.predict([failure], lower=lambda opts: None, verify_vector=True))
+    predictions = list(model.predict([failure], lower=lower, verify_vector=True))
+    assert len(predictions) == 6270
+    assert calls == [model.cv_key(cv) for cv in model.cv_variants() if cv[model.DYNAMIC]]
     assert len(calls) == len(set(calls)) == 54
     assert sum(p.static_equivalent for _, p in predictions) == 54 * 114
     calls.clear()
     monkeypatch.setattr(model, "backend_variants", lambda: iter([{model.STAGES: 2, model.VF: "max-parallel"}]))
-    assert all(not p.static_equivalent for _, p in model.predict([failure], lower=lambda o: None, verify_vector=True))
+    assert all(not p.static_equivalent for _, p in model.predict([failure], lower=lower, verify_vector=True))
+    assert not calls
+
+
+@pytest.mark.parametrize("routes, verify", [((True, ), True), ((False, ), True), ((True, False), False)])
+def test_no_vector_dependency_preserves_requested_order(monkeypatch, routes, verify):
+    monkeypatch.setattr(search_space, "DYNAMIC_CV", routes)
+    calls = []
+    rows = model.predict([_vector_failure()], lower=calls.append, verify_vector=verify)
+    expected = [{**cv, **back} for cv in model.cv_variants() for back in model.backend_variants()]
+    assert [opts for opts, _ in rows] == expected
     assert not calls
 
 

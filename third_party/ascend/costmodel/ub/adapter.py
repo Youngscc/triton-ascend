@@ -1,4 +1,4 @@
-"""A5 search space and TTAdapter data dependencies. Only the paired model predicts rescue peaks."""
+"""A5 rescue scheduling and TTAdapter data dependencies. Only the paired model predicts rescue peaks."""
 from __future__ import annotations
 
 import math
@@ -6,35 +6,22 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
-from itertools import product
 
-from .parameters import AUTO, DYNAMIC, FIELDS, LAYERS, MODE, OUTER, PRELOAD, SLOTS, STAGES, VF
+from .parameters import (AUTO, DYNAMIC, FIELDS, LAYERS, MODE, OUTER, PRELOAD, SLOTS, STAGES, VF,
+                         VF_REFERENCE, adapter_parameters, cv_key, vf_mode)
+from .search_space import VF_MODES, backend_variants, cv_variants
 
-VF_MODES = ("max-parallel", "ub-aware-op", "all-op")
+# Keep the adapter API used by the runtime and offline matrix tools.
+__all__ = [
+    "AdapterModel", "Buffer", "Failure", "predict", "tiling_options", "cv_key", "cv_variants", "backend_variants",
+    "ALIGNMENT", "AUTO", "DYNAMIC", "FIELDS", "LAYERS", "MODE", "OUTER", "PRELOAD", "SLOTS", "STAGES", "VF", "VF_MODES",
+]
+
 ALIGNMENT = 32
-
-
-def cv_variants():
-    yield {DYNAMIC: False}
-    for slots, outer in product(product((1, 2, 3), repeat=3), (False, True)):
-        yield {DYNAMIC: True, **dict(zip(SLOTS, slots)), OUTER: outer}
-
-
-def backend_variants():
-    modes = [{STAGES: stages, AUTO: stages != 1} for stages in (1, 2, 3)]
-    modes.extend({MODE: tuple(zip(LAYERS, counts)), AUTO: True} for counts in product((1, 2), repeat=len(LAYERS)))
-    for mode, preload, vf in product(modes, (False, True), VF_MODES):
-        yield {**mode, PRELOAD: preload, VF: vf}
 
 
 def tiling_options(options):
     return {k: v for k, v in options.items() if k not in FIELDS}
-
-
-def cv_key(options):
-    if not options.get(DYNAMIC):
-        return (False, )
-    return (True, *(options.get(k) or default for k, default in zip(SLOTS, (3, 2, 1))), bool(options.get(OUTER)))
 
 
 @dataclass(frozen=True)
@@ -326,21 +313,15 @@ class AdapterModel:
                        or re.search(r"\b(?:linalg\.(?:batch_)?matmul|hivm\.hir\.mmad)\b", ir) is not None)
         self._peak = lru_cache(maxsize=32)(self._estimate)
 
-    def _parameters(self, options):
-        enabled = options.get(AUTO) is not False and options.get(STAGES) != 1
-        copies = dict(options.get(MODE) or ()).get("ub", 2) if enabled else 1
-        preload = not options.get(DYNAMIC, False) and options.get(PRELOAD) is not False
-        return copies, preload, options.get(VF) or VF_MODES[0]
-
     def peak(self, options):
-        return None if self.buffers is None else self._peak(*self._parameters(options))
+        return None if self.buffers is None else self._peak(*adapter_parameters(options))
 
     def explain(self, options):
         """Return only operation kinds, line ranges and byte counts, never IR or addresses."""
         if self.buffers is None:
             return None
         rows = []
-        peak = self._estimate(*self._parameters(options), trace=rows)
+        peak = self._estimate(*adapter_parameters(options), trace=rows)
         return {"peak_B": peak, "objects": rows}
 
     def _estimate(self, copies, preload, vf, trace=None):
@@ -404,24 +385,25 @@ def predict(failures, *, lower=None, verify_vector=False):
     if any(f.before_vf and f.optimizer for f in failures):
         from .vf_partition import RescuePartitions
         vf = RescuePartitions(failures, baselines)
-    # The static layout is first. Do not spend 54 extra frontend calls on
-    # a vector kernel with no safe candidate in the original VF mode.
-    # Switching VF alone does not create duplicate trials on unverified layouts.
+    layouts = cv_variants()
+    check_revert = (verify_vector and lower is not None and len(failures) == 1
+                    and baselines.can_verify_vector_revert())
+    if check_revert:
+        # A safe static prediction in the original VF mode must precede any vector revert checks.
+        layouts = sorted(layouts, key=lambda cv: cv[DYNAMIC])
     static_viable = False
-    for cv in cv_variants():
-        equivalent = (verify_vector and static_viable and lower is not None and cv[DYNAMIC]
-                      and baselines.verify_vector_revert(cv_key(cv), lower))
+    for cv in layouts:
+        equivalent = static_viable and cv[DYNAMIC] and baselines.verify_vector_revert(cv_key(cv), lower)
         for backend in backend_variants():
             values = {**cv, **backend}
             request = {**backend, DYNAMIC: False} if equivalent else values
             prediction = baselines.forecast(request)
-            if vf and values[VF] != "max-parallel":
+            if vf and values[VF] != VF_REFERENCE:
                 effective = {**request, DYNAMIC: False} if cv_key(request) in baselines.reverted else request
                 prediction = vf.resolve(effective, prediction)
             if equivalent:
                 prediction = replace(prediction, static_equivalent=True)
-            elif (verify_vector and not cv[DYNAMIC] and len(failures) == 1
-                  and backend[VF] == (failures[0].options.get(VF) or "max-parallel") and prediction.peak is not None
-                  and failures[0].capacity and prediction.peak <= failures[0].capacity):
+            elif (check_revert and not cv[DYNAMIC] and backend[VF] == vf_mode(failures[0].options)
+                  and prediction.peak is not None and failures[0].capacity and prediction.peak <= failures[0].capacity):
                 static_viable = True
             yield values, prediction

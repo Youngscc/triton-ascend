@@ -19,11 +19,11 @@ from pathlib import Path
 
 from . import preplan, vf_mixed, vf_outline
 from .adapter import Failure, _SHAPE
-from .dual_ir import Baselines, _functions, _key
+from .dual_ir import Baselines, _functions
 from .model_types import LifeInterval, MemoryEntry, UnsupportedModelError
-from .parameters import VF
+from .parameters import VF, VF_REFERENCE, model_key as _key
 
-MODES = ("max-parallel", "all-op", "ub-aware-op")
+MODES = (VF_REFERENCE, "all-op", "ub-aware-op")
 _CALL = re.compile(r"\bcall @[\w.$-]+_fused_\d+\(")
 
 
@@ -171,7 +171,7 @@ class PartitionPreview:
         if not model.models:
             raise UnsupportedModelError(model.reason)
         self.base = model.models[0]
-        if self.base.key[3] != MODES[0]:
+        if self.base.key[3] != VF_REFERENCE:
             raise UnsupportedModelError("expected_max_parallel_baseline")
         if preplan.read_ub_hardware(before) != preplan.read_ub_hardware(failure.preplan):
             raise UnsupportedModelError("vf_target_mismatch")
@@ -210,7 +210,7 @@ class PartitionPreview:
         return result
 
     def _outline_preview(self, source, mode, reference):
-        old, new = self._outline(MODES[0]), self._outline(mode)
+        old, new = self._outline(VF_REFERENCE), self._outline(mode)
         entries, _ = self.scope.project(self.base.key, source, self.mixed)
         if self.mixed and self.base.reuse_exchange:
             entries = vf_outline.conditional_handoff(self.scope, entries, self.lines, old, new)
@@ -255,7 +255,7 @@ class PartitionPreview:
     def _partition(self, mode):
         if mode not in self.partitions:
             ir = self._module(mode)
-            if mode == MODES[0]:
+            if mode == VF_REFERENCE:
                 self.original = ir
             self.partitions[mode] = boundaries(ir)
         return self.partitions[mode]
@@ -264,10 +264,10 @@ class PartitionPreview:
         key = _key(options)
         if key[0] != self.base.key[0] or key[3] not in MODES:
             return Preview(None, None, "unsupported_vf_request")
-        source = _key({**options, VF: MODES[0]})
+        source = _key({**options, VF: VF_REFERENCE})
         baseline = self.base.forecast(source, False)
         reference = baseline.peak
-        if key[3] == MODES[0]:
+        if key[3] == VF_REFERENCE:
             return Preview(reference, reference, "original_layout")
         if self.outline and baseline.reason == "preload_exchange_overflow":
             return Preview(reference, reference, baseline.reason)
@@ -296,11 +296,12 @@ class PartitionPreview:
                 if key[3] == "all-op":
                     return Preview(reference, None, "mixed_all_op_bypass")
                 peak, separate, packed = vf_mixed.project(self.base, self.cube, self.scope, source,
-                                                          self._module(MODES[0]), self._module(key[3]), self.catalog)
+                                                          self._module(VF_REFERENCE), self._module(key[3]),
+                                                          self.catalog)
                 return Preview(reference, peak, "mixed_narrow_preview", separate_bytes=separate,
                                packed_compatible=packed)
             entries, _ = self.scope.project(self.base.key, source, False)
-            old = self._partition(MODES[0])
+            old = self._partition(VF_REFERENCE)
             if key[3] == "all-op":
                 graph, saved = _project_tree(self.scope, entries, self.lines, self.original)
                 if not saved:
@@ -335,7 +336,7 @@ class RescuePartitions:
         if prediction.reason == "baseline_conflict" or any(m.key[0] == key[0] and m.key[3] == key[3]
                                                            for m in self.models):
             return prediction
-        sources = [m for m in self.models if m.key[0] == key[0] and m.key[3] == MODES[0]]
+        sources = [m for m in self.models if m.key[0] == key[0] and m.key[3] == VF_REFERENCE]
         if not sources:
             return prediction
         if key in self.cache:
